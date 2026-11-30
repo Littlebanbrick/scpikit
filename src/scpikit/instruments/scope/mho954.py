@@ -1,0 +1,329 @@
+"""RIGOL MHO954 示波器驱动。
+
+设计原则(每条都对应一个真实的坑):
+
+1. **不问就不知道**。每次设置完都回读校验;不等就信,迟早拿到
+   量程不对的整批数据。
+2. **禁用 AUToscale**。自动量程在不同 trial 之间会选不同的垂直档,
+   8~12 bit 的量化误差随之变化,实验之间就不可比了。
+3. **时基/采样率显式设定**。500 MHz / 4 GSa/s 对本项目是严重过剩:
+   默认 10 kpts 在 4 GSa/s 下只有 2.5 µs 窗口,连一个 kHz 周期的百分之一
+   都不到。必须主动压到 1~50 MSa/s。
+4. **12 bit 按 WORD(16 bit)读**。用 BYTE 会白白丢掉 4 bit 分辨率。
+5. **触发失败/削顶必须报无效**,不能静默返回数据。
+6. **时间轴回读**,不硬编码采样间隔。
+"""
+
+from __future__ import annotations
+
+import struct
+import time
+
+from ...errors import InvalidMeasurement, SettingMismatch, TransportError
+from ...transport.base import BaseTransport, DEFAULT_TIMEOUT
+from ...waveform import Preamble, Waveform
+from ..base import Identity, Instrument
+
+DEFAULT_CHUNK_POINTS = 100_000
+
+
+# --------------------------------------------------------------------- 驱动
+class RigolMHO(Instrument):
+    """RIGOL MHO 系列(本项目为 MHO954)驱动。"""
+
+    def __init__(
+        self,
+        transport: BaseTransport,
+        *,
+        strict: bool = True,
+        readback_tolerance: float = 0.02,
+        timeout: float = DEFAULT_TIMEOUT,
+    ) -> None:
+        self.t = transport
+        self.strict = strict
+        self.readback_tolerance = readback_tolerance
+        self.timeout = timeout
+        self._identity: Identity | None = None
+
+    # ------------------------------------------------------------- 基础
+    def identify(self) -> Identity:
+        raw = self.t.query("*IDN?", timeout=self.timeout)
+        self._identity = Identity.parse(raw)
+        return self._identity
+
+    @property
+    def identity(self) -> Identity:
+        if self._identity is None:
+            return self.identify()
+        return self._identity
+
+    def check_errors(self) -> str:
+        """读仪器错误队列。空队列返回 ``'0,"No error"'``。"""
+        return self.t.query(":SYSTem:ERRor?", timeout=self.timeout)
+
+    # ------------------------------------------------------------- 通道
+    def set_channel(
+        self,
+        channel: int,
+        *,
+        scale: float | None = None,
+        offset: float | None = None,
+        coupling: str | None = None,
+        probe: float | None = None,
+        bwlimit: str | None = None,
+        display: bool | None = None,
+        verify: bool = True,
+    ) -> None:
+        """设置模拟通道。``scale`` 单位为 V/div,``offset`` 单位为 V。"""
+        self._check_channel(channel)
+        if display is not None:
+            self.t.write(f":CHANnel{channel}:DISPlay {'ON' if display else 'OFF'}")
+        if coupling is not None:
+            self.t.write(f":CHANnel{channel}:COUPling {coupling.upper()}")
+        if probe is not None:
+            self.t.write(f":CHANnel{channel}:PROBe {probe:g}")
+        if bwlimit is not None:
+            # 20M 带宽限制:测噪声时打开,避免把示波器自己的噪声算进去
+            self.t.write(f":CHANnel{channel}:BWLimit {bwlimit.upper()}")
+        if scale is not None:
+            self.t.write(f":CHANnel{channel}:SCALe {scale:.6e}")
+        if offset is not None:
+            self.t.write(f":CHANnel{channel}:OFFSet {offset:.6e}")
+
+        if verify:
+            if scale is not None:
+                self._verify(
+                    float(self.t.query(f":CHANnel{channel}:SCALe?", timeout=self.timeout)),
+                    scale, f"CH{channel} 垂直档位",
+                )
+            if offset is not None:
+                self._verify(
+                    float(self.t.query(f":CHANnel{channel}:OFFSet?", timeout=self.timeout)),
+                    offset, f"CH{channel} 垂直偏移", absolute_tol=1e-3,
+                )
+
+    def get_channel(self, channel: int) -> dict[str, object]:
+        self._check_channel(channel)
+        return {
+            "scale_v_per_div": float(self.t.query(f":CHANnel{channel}:SCALe?", timeout=self.timeout)),
+            "offset_v": float(self.t.query(f":CHANnel{channel}:OFFSet?", timeout=self.timeout)),
+            "coupling": self.t.query(f":CHANnel{channel}:COUPling?", timeout=self.timeout),
+            "probe": float(self.t.query(f":CHANnel{channel}:PROBe?", timeout=self.timeout)),
+            "bwlimit": self.t.query(f":CHANnel{channel}:BWLimit?", timeout=self.timeout),
+            "display": self.t.query(f":CHANnel{channel}:DISPlay?", timeout=self.timeout),
+        }
+
+    # ------------------------------------------------------------- 时基
+    def set_timebase(
+        self, scale: float, *, offset: float | None = None, verify: bool = True
+    ) -> None:
+        """``scale`` 单位为 s/div。屏幕上共 10 格。"""
+        self.t.write(":TIMebase:MODE MAIN")
+        self.t.write(f":TIMebase:MAIN:SCALe {scale:.6e}")
+        if offset is not None:
+            self.t.write(f":TIMebase:MAIN:OFFSet {offset:.6e}")
+        if verify:
+            self._verify(
+                float(self.t.query(":TIMebase:MAIN:SCALe?", timeout=self.timeout)),
+                scale, "时基档位",
+            )
+
+    def get_sample_rate(self) -> float:
+        return float(self.t.query(":ACQuire:SRATe?", timeout=self.timeout))
+
+    # ------------------------------------------------------------- 采集
+    def set_acquire(
+        self,
+        *,
+        memory_depth: int | None = None,
+        acquire_type: str | None = None,
+        verify: bool = True,
+    ) -> None:
+        if acquire_type is not None:
+            self.t.write(f":ACQuire:TYPE {acquire_type.upper()}")
+        if memory_depth is not None:
+            self.t.write(f":ACQuire:MDEPth {int(memory_depth)}")
+        if verify and memory_depth is not None:
+            actual = int(float(self.t.query(":ACQuire:MDEPth?", timeout=self.timeout)))
+            if actual != int(memory_depth):
+                raise SettingMismatch(
+                    f"存储深度未生效:设定 {memory_depth},回读 {actual}。"
+                    "有些档位仪器不支持,会静默取最接近的合法值。"
+                )
+
+    def configure_for_measurement(
+        self,
+        *,
+        channels: tuple[int, ...] = (1, 2),
+        vertical_scale: float,
+        timebase_scale: float,
+        memory_depth: int,
+        coupling: str = "DC",
+        probe: float = 1.0,
+        bwlimit: str | None = None,
+    ) -> dict[str, object]:
+        """一次性把台架调到一个已知、可复现的测量状态。
+
+        顺序有意为之:先关掉用不到的通道(4 通道全开会让每通道
+        采样率降到 1 GSa/s),再定时基与存储深度,最后设垂直档位。
+        """
+        for ch in (1, 2, 3, 4):
+            self.t.write(f":CHANnel{ch}:DISPlay {'ON' if ch in channels else 'OFF'}")
+        self.t.write(":TIMebase:MODE MAIN")
+        self.set_acquire(memory_depth=memory_depth)
+        self.set_timebase(timebase_scale)
+        for ch in channels:
+            self.set_channel(
+                ch,
+                scale=vertical_scale,
+                offset=0.0,
+                coupling=coupling,
+                probe=probe,
+                bwlimit=bwlimit,
+            )
+        return self.snapshot(channels=channels)
+
+    def snapshot(self, *, channels: tuple[int, ...] = (1, 2)) -> dict[str, object]:
+        """仪器状态快照 —— 每个 trial 都要存一份,否则"可复现"是空话。"""
+        ident = self.identity
+        snap: dict[str, object] = {
+            "idn": ident.raw,
+            "model": ident.model,
+            "serial": ident.serial,
+            "firmware": ident.firmware,
+            "timebase_s_per_div": float(self.t.query(":TIMebase:MAIN:SCALe?", timeout=self.timeout)),
+            "memory_depth": int(float(self.t.query(":ACQuire:MDEPth?", timeout=self.timeout))),
+            "sample_rate_hz": self.get_sample_rate(),
+            "channels": {},
+        }
+        for ch in channels:
+            snap["channels"][str(ch)] = self.get_channel(ch)
+        return snap
+
+    # ------------------------------------------------------------- 触发
+    def single_capture(
+        self,
+        *,
+        timeout: float = 5.0,
+        poll_interval: float = 0.02,
+        edge_source: int | None = None,
+        edge_level: float | None = None,
+    ) -> None:
+        """单次采集并等到触发完成。
+
+        **必须轮询 ``:TRIGger:STATus?``**。发完 ``:SINGle`` 立刻读波形,
+        读到的是上一轮的旧数据 —— 而且看起来完全正常,是最难发现的错。
+        """
+        if edge_source is not None:
+            self.t.write(f":TRIGger:EDGE:SOURce CHANnel{edge_source}")
+            if edge_level is not None:
+                self.t.write(f":TRIGger:EDGE:LEVel {edge_level:.6e}")
+        self.t.write(":TRIGger:SWEep SINGle")
+        self.t.write(":SINGle")
+
+        deadline = time.monotonic() + timeout
+        status = ""
+        while time.monotonic() < deadline:
+            status = self.t.query(":TRIGger:STATus?", timeout=self.timeout).strip().upper()
+            if status in ("TD", "STOP"):
+                self.t.write(":STOP")
+                return
+            if status == "AUTO":
+                raise InvalidMeasurement(
+                    "触发条件迟迟不满足,仪器已转入 AUTO 扫描 —— "
+                    "通常是信号幅度太小或未接入,这次数据不可信"
+                )
+            time.sleep(poll_interval)
+        raise InvalidMeasurement(
+            f"等待触发超时({timeout:.1f}s),最后状态 {status!r} —— 本次采集无效"
+        )
+
+    # ------------------------------------------------------------- 读波形
+    def read_preamble(self) -> Preamble:
+        return Preamble.parse(self.t.query(":WAVeform:PREamble?", timeout=self.timeout))
+
+    def read_waveform(
+        self,
+        channel: int = 1,
+        *,
+        raw: bool = False,
+        chunk_points: int = DEFAULT_CHUNK_POINTS,
+        timeout: float = 30.0,
+    ) -> Waveform:
+        """读取一条波形。
+
+        ``raw=False`` 读屏幕数据(约 1 kpts,快,适合调试);
+        ``raw=True`` 读全部存储深度,按 ``chunk_points`` 分块传输 ——
+        一次读 100 Mpts 会撑爆缓冲区并让仪器超时,必须分块。
+        """
+        self._check_channel(channel)
+        self.t.write(f":WAVeform:SOURce CHANnel{channel}")
+        self.t.write(":WAVeform:FORMat WORD")   # 12 bit 仪器不能用 BYTE
+        self.t.write(f":WAVeform:MODE {'RAW' if raw else 'NORMal'}")
+
+        preamble = self.read_preamble()
+        total = preamble.points
+        if total <= 0:
+            raise InvalidMeasurement(f"CH{channel} 没有可读数据(存储深度为 0?)")
+
+        chunks: list[bytes] = []
+        start = 1
+        while start <= total:
+            stop = min(start + chunk_points - 1, total)
+            if raw:
+                self.t.write(f":WAVeform:STARt {start}")
+                self.t.write(f":WAVeform:STOP {stop}")
+            body = self.t.query_block(":WAVeform:DATA?", timeout=timeout)
+            if not body:
+                raise TransportError(
+                    f"CH{channel} 在 {start}..{stop} 区间读回空块"
+                )
+            chunks.append(body)
+            start = stop + 1
+
+        return self._decode(channel, preamble, b"".join(chunks))
+
+    def _decode(self, channel: int, preamble: Preamble, body: bytes) -> Waveform:
+        fmt = preamble.format.upper()
+        if fmt.startswith("WORD"):
+            usable = len(body) - (len(body) % 2)
+            codes = list(struct.unpack(f"<{usable // 2}H", body[:usable]))
+        elif fmt.startswith("BYTE"):
+            codes = list(body)
+        else:
+            codes = [int(float(v)) for v in body.decode("ascii", "replace").split(",") if v.strip()]
+
+        y_inc = preamble.y_increment
+        volts = [(c - preamble.y_origin - preamble.y_reference) * y_inc for c in codes]
+        x_inc = preamble.x_increment
+        x_org = preamble.x_origin
+        time_axis = [x_org + i * x_inc for i in range(len(volts))]
+        return Waveform(channel=channel, time=time_axis, volts=volts,
+                        preamble=preamble, codes=codes)
+
+    # ------------------------------------------------------------- 内部
+    @staticmethod
+    def _check_channel(channel: int) -> None:
+        if channel not in (1, 2, 3, 4):
+            raise ValueError(f"通道号必须是 1~4,收到 {channel}")
+
+    def _verify(
+        self,
+        actual: float,
+        expected: float,
+        what: str,
+        *,
+        absolute_tol: float | None = None,
+    ) -> None:
+        if absolute_tol is not None:
+            ok = abs(actual - expected) <= absolute_tol + abs(expected) * 1e-6
+        elif expected == 0:
+            ok = abs(actual) <= 1e-9
+        else:
+            ok = abs(actual - expected) <= abs(expected) * self.readback_tolerance
+        if not ok:
+            message = f"{what}回读不符:设定 {expected:g},回读 {actual:g}"
+            if self.strict:
+                raise SettingMismatch(
+                    message + " —— 指令可能被忽略,或被 AUToscale/其他设置覆盖"
+                )
