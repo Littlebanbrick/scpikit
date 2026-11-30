@@ -1,0 +1,398 @@
+"""驱动的正确性验证 —— 全部跑在假示波器上,不需要硬件也不需要网络。
+
+运行::
+
+    python3 -m unittest discover -s tests -v
+"""
+
+from __future__ import annotations
+
+import math
+import pathlib
+import sys
+import tempfile
+import time
+import unittest
+
+sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[1] / "src"))
+
+from scpikit.errors import InvalidMeasurement, SettingMismatch, TransportError  # noqa: E402
+from scpikit.features import (  # noqa: E402
+    clipping_metrics,
+    find_minus_3db,
+    measure_gain,
+    project_tone,
+)
+from scpikit.instruments.base import Identity
+from scpikit.instruments.scope.mho954 import RigolMHO
+from scpikit.waveform import Preamble, Waveform  # noqa: E402
+from scpikit.store import WaveformStore, new_trial  # noqa: E402
+from scpikit.instruments.scope.fake import FakeRigolTransport
+from scpikit.transport import BaseTransport  # noqa: E402
+
+
+# ---------------------------------------------------------------- 测试替身
+class CannedTransport(BaseTransport):
+    """按脚本回放字节的传输层,用来单测 IEEE 块解析。"""
+
+    def __init__(self, data: bytes) -> None:
+        super().__init__()
+        self._data = bytearray(data)
+        self.sent: list[bytes] = []
+
+    def _send(self, data: bytes) -> None:
+        self.sent.append(data)
+
+    def _recv(self, timeout: float) -> bytes:
+        if not self._data:
+            time.sleep(min(max(timeout, 0.0), 0.001))
+            return b""
+        chunk = bytes(self._data)
+        self._data.clear()
+        return chunk
+
+    def _close(self) -> None:
+        pass
+
+
+def make_wave(volts: list[float], fs: float) -> Waveform:
+    """构造一条 ±2 V 量程的波形,量程边界与真机同理由 preamble 推出。"""
+    n = len(volts)
+    y_inc = 4.0 / 65536.0          # 8 格 × 0.5 V/div = 4 V 满量程
+    pre = Preamble(
+        format="WORD", type="NORM", points=n, count=1,
+        x_increment=1.0 / fs, x_origin=0.0, x_reference=0.0,
+        y_increment=y_inc, y_origin=-2.0, y_reference=32768.0,
+    )
+    return Waveform(
+        channel=1,
+        time=[i / fs for i in range(n)],
+        volts=list(volts),
+        preamble=pre,
+    )
+
+
+def sine(amplitude: float, freq: float, fs: float, n: int, dc: float = 0.0) -> list[float]:
+    return [dc + amplitude * math.sin(2.0 * math.pi * freq * i / fs) for i in range(n)]
+
+
+# ---------------------------------------------------------------- 传输层
+class TestIeeeBlock(unittest.TestCase):
+    def test_short_block(self) -> None:
+        payload = b"\x01\x02\x03\x04"
+        block = b"#1" + b"4" + payload
+        t = CannedTransport(block)
+        self.assertEqual(t.read_block(timeout=1.0), payload)
+
+    def test_multi_digit_length(self) -> None:
+        payload = bytes(range(256)) * 5           # 1280 字节
+        header = f"#{len(str(len(payload)))}{len(payload)}".encode()
+        t = CannedTransport(header + payload)
+        self.assertEqual(t.read_block(timeout=1.0), payload)
+
+    def test_trailing_newline_consumed(self) -> None:
+        """块尾多一个换行不能污染下一次查询。"""
+        block = b"#1" + b"2" + b"\xAA\xBB" + b"\n" + b"OK\n"
+        t = CannedTransport(block)
+        self.assertEqual(t.read_block(timeout=1.0), b"\xAA\xBB")
+        self.assertEqual(t.read_line(timeout=1.0), "OK")
+
+    def test_non_block_raises(self) -> None:
+        t = CannedTransport(b'-113,"Undefined header"\n')
+        with self.assertRaises(TransportError):
+            t.read_block(timeout=1.0)
+
+    def test_text_query(self) -> None:
+        t = CannedTransport(b"RIGOL TECHNOLOGIES,MHO954,X,00.01.00\n")
+        self.assertEqual(
+            t.query("*IDN?", timeout=1.0), "RIGOL TECHNOLOGIES,MHO954,X,00.01.00"
+        )
+        self.assertEqual(t.sent, [b"*IDN?\n"])
+
+
+# ---------------------------------------------------------------- 基础解析
+class TestParsing(unittest.TestCase):
+    def test_identity(self) -> None:
+        ident = Identity.parse("RIGOL TECHNOLOGIES,MHO954,MHO9B000000000,00.01.00")
+        self.assertEqual(ident.vendor, "RIGOL TECHNOLOGIES")
+        self.assertEqual(ident.model, "MHO954")
+        self.assertEqual(ident.serial, "MHO9B000000000")
+        self.assertEqual(ident.firmware, "00.01.00")
+
+    def test_preamble(self) -> None:
+        text = "WORD,NORM,10000,1,1e-06,-5e-03,0.0,6.1e-05,0.0,32768"
+        pre = Preamble.parse(text)
+        self.assertEqual(pre.format, "WORD")
+        self.assertEqual(pre.points, 10000)
+        self.assertAlmostEqual(pre.sample_rate, 1e6, places=3)
+
+    def test_preamble_too_short(self) -> None:
+        with self.assertRaises(TransportError):
+            Preamble.parse("WORD,NORM,1")
+
+
+# ---------------------------------------------------------------- 驱动
+class TestRigolDriver(unittest.TestCase):
+    def _driver(self, **kwargs: object) -> tuple[RigolMHO, FakeRigolTransport]:
+        fake = FakeRigolTransport(**kwargs)  # type: ignore[arg-type]
+        return RigolMHO(fake), fake
+
+    def test_identify(self) -> None:
+        driver, _ = self._driver()
+        ident = driver.identify()
+        self.assertEqual(ident.model, "MHO954")
+        self.assertEqual(ident.serial, "MHO9B000000000")
+
+    def test_single_capture_polls_trigger_status(self) -> None:
+        """必须轮询 :TRIGger:STATus?,否则读到的是上一轮的旧波形。"""
+        driver, fake = self._driver(trigger_polls=3)
+        driver.single_capture(timeout=2.0, poll_interval=0.001)
+        polls = [c for c in fake.commands if "STAT" in c.upper()]
+        self.assertGreaterEqual(len(polls), 3)
+        self.assertEqual(fake.trigger["status"], "STOP")
+        self.assertIn(":SINGle", fake.commands)
+
+    def test_single_capture_times_out(self) -> None:
+        driver, fake = self._driver(trigger_polls=10_000)
+        with self.assertRaises(InvalidMeasurement):
+            driver.single_capture(timeout=0.2, poll_interval=0.001)
+
+    def test_single_capture_auto_sweep_is_invalid(self) -> None:
+        driver, _ = self._driver(auto_sweep=True)
+        with self.assertRaises(InvalidMeasurement):
+            driver.single_capture(timeout=0.2, poll_interval=0.001)
+
+    def test_channel_readback_ok(self) -> None:
+        driver, fake = self._driver()
+        driver.set_channel(1, scale=1.0, coupling="DC", probe=10)
+        self.assertAlmostEqual(float(fake.channels[1]["scale"]), 1.0, places=9)
+        self.assertEqual(fake.channels[1]["coupling"], "DC")
+        self.assertAlmostEqual(float(fake.channels[1]["probe"]), 10.0, places=9)
+
+    def test_channel_mismatch_raises(self) -> None:
+        """量程没生效必须立刻报错,不能默默跑完一整批实验。"""
+        driver, _ = self._driver(honor_scale=False)
+        with self.assertRaises(SettingMismatch):
+            driver.set_channel(1, scale=2.5)
+
+    def test_memory_depth_mismatch_raises(self) -> None:
+        driver, _ = self._driver(honor_memory_depth=False, memory_depth=10_000)
+        with self.assertRaises(SettingMismatch):
+            driver.set_acquire(memory_depth=100_000)
+
+    def test_memory_depth_ok(self) -> None:
+        driver, fake = self._driver(memory_depth=10_000)
+        driver.set_acquire(memory_depth=100_000)
+        self.assertEqual(int(fake.acquire["mdepth"]), 100_000)
+
+    def test_timebase_and_sample_rate(self) -> None:
+        """采样率 = 存储深度 / (10 格 × 时基),这是真机的物理关系。"""
+        driver, _ = self._driver(memory_depth=100_000, timebase_scale=1e-3)
+        driver.set_acquire(memory_depth=100_000)
+        driver.set_timebase(1e-3)
+        self.assertAlmostEqual(driver.get_sample_rate(), 1e7, delta=1.0)
+
+    def test_configure_for_measurement_snapshot(self) -> None:
+        driver, fake = self._driver()
+        snap = driver.configure_for_measurement(
+            channels=(1, 2), vertical_scale=0.5, timebase_scale=1e-3, memory_depth=10_000
+        )
+        self.assertEqual(snap["serial"], "MHO9B000000000")
+        self.assertEqual(snap["memory_depth"], 10_000)
+        self.assertEqual(set(snap["channels"]), {"1", "2"})
+        self.assertEqual(fake.channels[3]["display"], "OFF")
+        self.assertEqual(fake.channels[4]["display"], "OFF")
+        self.assertEqual(fake.channels[1]["display"], "ON")
+
+
+# ---------------------------------------------------------------- 读波形
+class TestWaveformRead(unittest.TestCase):
+    def test_normal_mode(self) -> None:
+        # 存储深度 1000、时基 1 ms/div → 窗口 10 ms、采样率 100 kSa/s
+        fake = FakeRigolTransport(
+            memory_depth=1_000, timebase_scale=1e-3,
+            channel_scale=0.5, signal_freq=1_000.0, amplitude_v=0.2,
+        )
+        driver = RigolMHO(fake)
+        driver.set_acquire(memory_depth=1_000)
+        driver.set_timebase(1e-3)
+        driver.set_channel(1, scale=0.5)
+        driver.single_capture(timeout=2.0, poll_interval=0.001)
+
+        wave = driver.read_waveform(1)
+        self.assertEqual(wave.points, 1000)
+        self.assertAlmostEqual(wave.sample_rate, 1e5, delta=1.0)
+        self.assertTrue(wave.preamble.format.startswith("WORD"))
+        # 10 个周期,幅值应能准确恢复
+        amp, _ = project_tone(wave.volts, wave.sample_rate, 1_000.0)
+        self.assertAlmostEqual(amp, 0.2, delta=0.004)
+
+    def test_time_axis_comes_from_preamble(self) -> None:
+        fake = FakeRigolTransport(memory_depth=1_000, timebase_scale=1e-3)
+        driver = RigolMHO(fake)
+        driver.set_acquire(memory_depth=1_000)
+        driver.set_timebase(1e-3)
+        wave = driver.read_waveform(1)
+        step = wave.time[1] - wave.time[0]
+        self.assertAlmostEqual(step, 1.0 / 1e5, delta=1e-12)
+        self.assertAlmostEqual(wave.time[0], wave.preamble.x_origin, delta=1e-12)
+
+    def test_raw_mode_chunked(self) -> None:
+        """RAW 模式按块读,总点数必须等于存储深度,且跨块拼接正确。"""
+        fake = FakeRigolTransport(
+            memory_depth=10_000, timebase_scale=1e-3,
+            channel_scale=0.5, signal_freq=1_000.0, amplitude_v=0.2,
+        )
+        driver = RigolMHO(fake)
+        driver.set_acquire(memory_depth=10_000)
+        driver.set_timebase(1e-3)
+        driver.set_channel(1, scale=0.5)
+        driver.single_capture(timeout=2.0, poll_interval=0.001)
+
+        wave = driver.read_waveform(1, raw=True, chunk_points=3_000)
+        self.assertEqual(wave.points, 10_000)
+        starts = [c for c in fake.commands if c.upper().startswith(":WAV")]
+        self.assertTrue(any("STARt" in c for c in starts))
+        # 采样率 1 MSa/s,10 ms 窗口 → 10 个 1 kHz 周期
+        amp, _ = project_tone(wave.volts, wave.sample_rate, 1_000.0)
+        self.assertAlmostEqual(amp, 0.2, delta=0.004)
+
+    def test_12bit_codes_are_16bit(self) -> None:
+        """12 bit 仪器必须按 WORD 读取,BYTE 会白丢 4 bit 分辨率。"""
+        fake = FakeRigolTransport(memory_depth=1_000, timebase_scale=1e-3)
+        driver = RigolMHO(fake)
+        driver.set_acquire(memory_depth=1_000)
+        wave = driver.read_waveform(1)
+        self.assertTrue(any(c == ":WAVeform:FORMat WORD" for c in fake.commands))
+        self.assertGreater(max(wave.codes), 255)
+
+
+# ---------------------------------------------------------------- 特征
+class TestFeatures(unittest.TestCase):
+    def test_project_tone_recovers_amplitude(self) -> None:
+        fs, freq, amp, n = 1e5, 1_000.0, 0.25, 1_000
+        got, phase = project_tone(sine(amp, freq, fs, n), fs, freq)
+        self.assertAlmostEqual(got, amp, delta=1e-6)
+        # 相位以余弦为基准:纯正弦对应 +90°
+        self.assertAlmostEqual(phase, 90.0, delta=1e-6)
+
+    def test_project_tone_is_noise_robust(self) -> None:
+        """噪声落在别的频点,不该污染基波幅值。"""
+        fs, freq, amp, n = 1e5, 1_000.0, 0.25, 1_000
+        noisy = [
+            v + 0.05 * math.sin(2.0 * math.pi * 7_000.0 * i / fs)
+            for i, v in enumerate(sine(amp, freq, fs, n))
+        ]
+        got, _ = project_tone(noisy, fs, freq)
+        self.assertAlmostEqual(got, amp, delta=1e-6)
+
+    def test_measure_gain(self) -> None:
+        fs, freq, n = 1e5, 1_000.0, 1_000
+        vin = make_wave(sine(0.1, freq, fs, n), fs)
+        vout = make_wave(sine(0.4, freq, fs, n), fs)
+        m = measure_gain(vin, vout, freq)
+        self.assertTrue(m.valid, m.invalid_reason)
+        self.assertAlmostEqual(m.gain, 4.0, delta=1e-3)
+        self.assertAlmostEqual(m.gain_db, 12.041, delta=0.01)
+
+    def test_measure_gain_flags_weak_excitation(self) -> None:
+        fs, freq, n = 1e5, 1_000.0, 1_000
+        vin = make_wave(sine(1e-4, freq, fs, n), fs)
+        vout = make_wave(sine(4e-4, freq, fs, n), fs)
+        m = measure_gain(vin, vout, freq)
+        self.assertFalse(m.valid)
+        self.assertIn("激励过弱", m.invalid_reason)
+
+    def test_measure_gain_flags_clipping(self) -> None:
+        fs, freq, n = 1e5, 1_000.0, 1_000
+        vin = make_wave(sine(0.1, freq, fs, n), fs)
+        # 明显削顶:±0.4 V 的信号被 0.2 V 的边界压平
+        clipped = [max(-0.2, min(0.2, v)) for v in sine(0.4, freq, fs, n)]
+        vout = make_wave(clipped, fs)
+        m = measure_gain(vin, vout, freq)
+        self.assertFalse(m.valid)
+        self.assertTrue(
+            "平顶" in m.invalid_reason or "量程边界" in m.invalid_reason, m.invalid_reason
+        )
+
+    def test_clipping_metrics_on_saturated_wave(self) -> None:
+        fake = FakeRigolTransport(
+            memory_depth=1_000, timebase_scale=1e-3,
+            channel_scale=0.05,               # ±0.2 V 满量程
+            signal_freq=1_000.0, amplitude_v=0.5,
+        )
+        driver = RigolMHO(fake)
+        driver.set_acquire(memory_depth=1_000)
+        driver.set_timebase(1e-3)
+        driver.set_channel(1, scale=0.05)
+        wave = driver.read_waveform(1)
+        metrics = clipping_metrics(wave)
+        self.assertGreater(metrics["at_ceiling"], 0.01)
+        self.assertGreater(metrics["at_floor"], 0.01)
+
+    def test_find_minus_3db(self) -> None:
+        points = [(100.0, 2.0), (1_000.0, 2.0), (2_000.0, 2.0 / math.sqrt(2)), (4_000.0, 0.5)]
+        self.assertAlmostEqual(find_minus_3db(points) or 0.0, 2_000.0, delta=1.0)
+
+    def test_find_minus_3db_returns_none_when_out_of_range(self) -> None:
+        self.assertIsNone(find_minus_3db([(100.0, 2.0), (200.0, 1.9)]))
+
+
+# ---------------------------------------------------------------- 落盘
+class TestStore(unittest.TestCase):
+    def test_save_and_reload(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            store = WaveformStore(tmp)
+            fs, freq, n = 1e5, 1_000.0, 200
+            vin = make_wave(sine(0.1, freq, fs, n), fs)
+            vout = make_wave(sine(0.4, freq, fs, n), fs)
+            vin.channel, vout.channel = 1, 2
+
+            record = new_trial("exp01", 1, {"gain_code": 4, "filter_code": 2})
+            features = measure_gain(vin, vout, freq).as_dict()
+            record.features = features
+            record.valid = bool(features["valid"])
+
+            paths = store.save_trial(record, {1: vin, 2: vout})
+            self.assertIn("waveform", paths)
+            self.assertTrue(paths["waveform"].endswith(".csv.gz"))
+
+            rows = store.iter_manifest()
+            self.assertEqual(len(rows), 1)
+            self.assertEqual(rows[0]["config"]["gain_code"], 4)
+
+            data = store.read_csv("exp01", record.trial_id)
+            self.assertEqual(len(data["time_s"]), n)
+            self.assertEqual(len(data["ch1_v"]), n)
+            self.assertEqual(len(data["ch2_v"]), n)
+            self.assertAlmostEqual(max(abs(v) for v in data["ch2_v"]), 0.4, delta=0.01)
+            meta = data["_meta"]
+            self.assertEqual(meta["channels"], "ch1,ch2")  # type: ignore[index]
+
+            again = measure_gain(
+                make_wave(data["ch1_v"], fs),  # type: ignore[arg-type]
+                make_wave(data["ch2_v"], fs),  # type: ignore[arg-type]
+                freq,
+            )
+            self.assertAlmostEqual(again.gain, 4.0, delta=0.01)
+
+    def test_mismatched_channel_length_rejected(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            store = WaveformStore(tmp)
+            record = new_trial("exp02", 1)
+            w1 = make_wave([0.0] * 10, 1e3)
+            w2 = make_wave([0.0] * 11, 1e3)
+            w1.channel, w2.channel = 1, 2
+            with self.assertRaises(ValueError):
+                store.save_trial(record, {1: w1, 2: w2})
+
+    def test_manifest_survives_appends(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            store = WaveformStore(tmp)
+            for i in range(3):
+                store.append_manifest(new_trial("exp03", i))
+            self.assertEqual([r["index"] for r in store.iter_manifest()], [0, 1, 2])
+
+
+if __name__ == "__main__":
+    unittest.main(verbosity=2)
