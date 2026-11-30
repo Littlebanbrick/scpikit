@@ -1,0 +1,28 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "scpikit"
+version = "0.1.0"
+description = "模拟前端自动实验台:仪器控制、波形采集、特征提取与数据落盘"
+readme = "README.md"
+requires-python = ">=3.10"
+dependencies = []          # 刻意零依赖:标准库即可打通 LAN/USB 两条通道
+
+[project.scripts]
+scope-probe = "scpikit.instruments.scope.probe:main"
+
+[tool.setuptools]
+package-dir = { "" = "src" }
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.ruff]
+line-length = 100
+target-version = "py310"
+
+[tool.ruff.lint]
+select = ["E", "F", "W", "I", "UP", "B", "SIM"]
+ignore = ["E501"]          # 注释里中英混排,行长由人工控制
