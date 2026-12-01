@@ -56,11 +56,16 @@ Adding another oscilloscope model means adding one adapter file under
 
 ## Documentation
 
-- [Troubleshooting and known pitfalls](docs/troubleshooting.md) — stale
-  waveforms, memory depth, 12-bit decoding, autoscale, clipping, USBTMC
-  quirks, and why LAN is chosen despite having lower bandwidth than USB.
-- [MHO954 SCPI notes](src/scpikit/instruments/scope/scpi_notes.md) — command
-  list and preamble semantics for this model.
+Written in Chinese; updated in place, each ending with a changelog.
+
+- [仪器参数](docs/仪器参数.md) — instrument capabilities, sample-rate and memory-depth
+  relations, voltage coding, preamble semantics, and the parameters this project uses.
+- [排错](docs/排错.md) — failure modes, symptom first: stale waveforms, autoscale,
+  12-bit decoding, clipping, USBTMC quirks, transport choice.
+- [已知限制](docs/已知限制.md) — what this library does not do, where it has not been
+  validated, and which assumptions the measurements rest on.
+- [MHO954 SCPI notes](src/scpikit/instruments/scope/scpi_notes.md) — raw command list
+  for this model, kept next to its driver.
 
 ## AI-generated content
 
