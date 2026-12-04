@@ -2,7 +2,7 @@
 
 分层:
 
-    transport/    一次 SCPI 会话:LAN raw socket / USB USBTMC / IEEE 488.2 块
+    transport/    一次 SCPI 会话:LAN raw socket + IEEE 488.2 块解析
     instruments/  仪器驱动;一类设备一个子目录,一个型号一个适配器文件
                     scope/  RIGOL MHO954 驱动、假示波器、探针、指令笔记
     waveform.py   与型号无关的波形数据结构

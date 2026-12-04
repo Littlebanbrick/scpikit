@@ -6,10 +6,9 @@
 用法::
 
     scope-probe --fake                                   # 自检,不需要硬件
-    scope-probe --usb /dev/usbtmc1                        # USB USBTMC
     scope-probe --lan 192.168.1.50                        # LAN raw socket
     scope-probe --scan 192.168.1.                         # 扫网段找仪器
-    scope-probe --usb /dev/usbtmc1 --capture --freq 1000  # 完整测量
+    scope-probe --lan 192.168.1.148 --capture --freq 1000 # 完整测量
 """
 
 from __future__ import annotations
@@ -22,7 +21,7 @@ from ...errors import AfeLabError, InvalidMeasurement
 from ...features import measure_gain
 from .fake import FakeRigolTransport
 from .mho954 import RigolMHO
-from ...transport import TcpTransport, UsbtmcTransport
+from ...transport import TcpTransport
 from ...transport.tcp import scan_subnet
 
 
@@ -38,11 +37,9 @@ def build_transport(args: argparse.Namespace):
             # 假仪器里让 CH2 是 CH1 的 4 倍,好让摘要里看到真实增益
             channel_amplitudes={1: base, 2: base * 4.0},
         )
-    if args.usb:
-        return UsbtmcTransport(args.usb)
     if args.lan:
         return TcpTransport(args.lan, port=args.port)
-    raise AfeLabError("必须给出 --fake / --usb / --lan 之一")
+    raise AfeLabError("必须给出 --fake / --lan 之一")
 
 
 def do_scan(prefix: str, port: int) -> int:
@@ -119,7 +116,6 @@ def main(argv: list[str] | None = None) -> int:
     )
     source = parser.add_argument_group("连接方式")
     source.add_argument("--fake", action="store_true", help="用假示波器自检,不接硬件")
-    source.add_argument("--usb", metavar="NODE", help="USB USBTMC 设备节点")
     source.add_argument("--lan", metavar="HOST", help="LAN 地址,如 192.168.1.50")
     source.add_argument("--port", type=int, default=5555, help="SCPI raw socket 端口")
     parser.add_argument("--scan", metavar="PREFIX", help="扫描网段,如 192.168.1.")

@@ -6,7 +6,7 @@
 
 ```
 *IDN? → RIGOL TECHNOLOGIES,MHO954,MHO9B000000000,00.01.00
-VID:PID 1ab1:0452 · USBTMC(FE/03/01) · MAC 00:19:AF:xx:xx:xx
+MAC 00:19:AF:xx:xx:xx
 ```
 
 ## 驱动实际使用的指令

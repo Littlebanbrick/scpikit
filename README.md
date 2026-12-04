@@ -3,9 +3,10 @@
 Dependency-free Python drivers for lab instruments over SCPI, with a simulated
 instrument for offline testing.
 
-Currently supports the **RIGOL MHO954** oscilloscope over LAN (raw socket, port
-5555) or USB (USBTMC), together with waveform feature extraction and a
-compressed CSV data store.
+Currently supports the **RIGOL MHO954** oscilloscope over LAN (SCPI raw socket,
+port 5555), together with waveform feature extraction and a compressed CSV data
+store. LAN only: every instrument on the bench has an Ethernet port, so a single
+switch covers all of them.
 
 The bench also uses a **RIGOL DG5071** signal generator (single channel, 70 MHz)
 and a **RIGOL DP1308A** triple-output power supply. Their protocols are
@@ -23,7 +24,6 @@ python3 scripts/scope_probe.py --fake --capture
 
 # Real instrument
 python3 scripts/scope_probe.py --lan 192.168.1.50 --capture --freq 1000
-python3 scripts/scope_probe.py --usb /dev/usbtmc1 --capture --freq 1000
 
 # Find an instrument without knowing its IP
 python3 scripts/scope_probe.py --scan 192.168.1.
@@ -48,7 +48,7 @@ src/scpikit/
   waveform.py          model-agnostic Waveform / Preamble structures
   features.py          tone projection, gain, phase, THD, clipping, -3 dB point
   store.py             CSV.gz + manifest.jsonl data store and replay reader
-  transport/           one SCPI session: base / tcp (LAN) / usbtmc (USB)
+  transport/           one SCPI session: base / tcp (LAN raw socket)
   instruments/         one subdirectory per device class, one file per model
     base.py            Identity and the Instrument contract
     scope/             MHO954 driver, simulated instrument, CLI probe, SCPI notes
@@ -67,7 +67,7 @@ Written in Chinese; updated in place, each ending with a changelog.
 - [仪器参数](docs/仪器参数.md) — instrument capabilities, sample-rate and memory-depth
   relations, voltage coding, preamble semantics, and the parameters this project uses.
 - [排错](docs/排错.md) — failure modes, symptom first: stale waveforms, autoscale,
-  12-bit decoding, clipping, USBTMC quirks, transport choice.
+  12-bit decoding, clipping, stale waveform buffers, transport choice.
 - [已知限制](docs/已知限制.md) — what this library does not do, where it has not been
   validated, and which assumptions the measurements rest on.
 - [MHO954 SCPI notes](src/scpikit/instruments/scope/scpi_notes.md) — raw command list

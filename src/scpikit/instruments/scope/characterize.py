@@ -21,7 +21,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 from ...errors import AfeLabError, InvalidMeasurement, SettingMismatch
-from ...transport import TcpTransport, UsbtmcTransport
+from ...transport import TcpTransport
 from ..scope.mho954 import RigolMHO
 
 # 存储深度候选值(点数)。型号支持的档位由"设进去再回读"确定,不靠猜。
@@ -459,11 +459,8 @@ def run(args: argparse.Namespace) -> int:
     elif args.lan:
         transport = TcpTransport(args.lan, port=args.port)
         target = f"{args.lan}:{args.port}"
-    elif args.usb:
-        transport = UsbtmcTransport(args.usb)
-        target = args.usb
     else:
-        print("必须给出 --lan / --usb / --fake 之一", file=sys.stderr)
+        print("必须给出 --lan / --fake 之一", file=sys.stderr)
         return 2
 
     sections: list[tuple[str, list[str]]] = []
@@ -584,7 +581,6 @@ def main(argv: list[str] | None = None) -> int:
     )
     p.add_argument("--lan", metavar="HOST", help="LAN 地址")
     p.add_argument("--port", type=int, default=5555, help="SCPI raw socket 端口")
-    p.add_argument("--usb", metavar="NODE", help="USB USBTMC 设备节点")
     p.add_argument("--fake", action="store_true", help="用假示波器自检")
     p.add_argument("--depth", type=int, default=100_000, help="--fake 时的存储深度")
     p.add_argument("--timebase", type=float, default=1e-3, help="--fake 时的时基")

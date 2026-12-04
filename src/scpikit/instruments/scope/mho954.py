@@ -19,7 +19,7 @@ from __future__ import annotations
 import struct
 import time
 
-from ...errors import InvalidMeasurement, SettingMismatch, TransportError
+from ...errors import InstrumentError, InvalidMeasurement, SettingMismatch, TransportError
 from ...transport.base import BaseTransport, DEFAULT_TIMEOUT
 from ...waveform import Preamble, Waveform
 from ..base import Identity, Instrument
@@ -112,13 +112,29 @@ class RigolMHO(Instrument):
                     offset, f"CH{channel} 垂直偏移", absolute_tol=1e-3,
                 )
 
+    def _query_float(self, command: str) -> float:
+        """回读一个数值。解析失败时给出一条能定位问题的信息。
+
+        裸 ``ValueError`` 毫无用处 —— 它不告诉你是哪条指令、回了什么。
+        最常见的原因是**应答错位**(拿到上一条指令的答案),所以提示里点名这一条。
+        """
+        raw = self.t.query(command, timeout=self.timeout)
+        try:
+            return float(raw)
+        except ValueError as exc:
+            raise InstrumentError(
+                f"{command} 的回读不是数值:{raw!r}。"
+                "若回的是另一条指令的答案,说明传输层应答错位(USB 通道常见),"
+                "检查是否存在预读。"
+            ) from exc
+
     def get_channel(self, channel: int) -> dict[str, object]:
         self._check_channel(channel)
         return {
-            "scale_v_per_div": float(self.t.query(f":CHANnel{channel}:SCALe?", timeout=self.timeout)),
-            "offset_v": float(self.t.query(f":CHANnel{channel}:OFFSet?", timeout=self.timeout)),
+            "scale_v_per_div": self._query_float(f":CHANnel{channel}:SCALe?"),
+            "offset_v": self._query_float(f":CHANnel{channel}:OFFSet?"),
             "coupling": self.t.query(f":CHANnel{channel}:COUPling?", timeout=self.timeout),
-            "probe": float(self.t.query(f":CHANnel{channel}:PROBe?", timeout=self.timeout)),
+            "probe": self._query_float(f":CHANnel{channel}:PROBe?"),
             "bwlimit": self.t.query(f":CHANnel{channel}:BWLimit?", timeout=self.timeout),
             "display": _on_off(
                 self.t.query(f":CHANnel{channel}:DISPlay?", timeout=self.timeout)
