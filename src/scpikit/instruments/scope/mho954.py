@@ -27,6 +27,16 @@ from ..base import Identity, Instrument
 DEFAULT_CHUNK_POINTS = 100_000
 
 
+def _on_off(value: object) -> str:
+    """把开关类回读统一成 ``"ON"`` / ``"OFF"``。
+
+    不同固件回报形式不一致(``ON`` / ``1`` / ``TRUE``)。设置开关时若把 ``"1"``
+    误判成关,通道会被静默关掉 —— 不抛异常,只在下一次测量时表现为"没有数据"。
+    """
+    text = str(value).strip().upper()
+    return "ON" if text in ("1", "ON", "TRUE", "YES") else "OFF"
+
+
 # --------------------------------------------------------------------- 驱动
 class RigolMHO(Instrument):
     """RIGOL MHO 系列(本项目为 MHO954)驱动。"""
@@ -110,7 +120,9 @@ class RigolMHO(Instrument):
             "coupling": self.t.query(f":CHANnel{channel}:COUPling?", timeout=self.timeout),
             "probe": float(self.t.query(f":CHANnel{channel}:PROBe?", timeout=self.timeout)),
             "bwlimit": self.t.query(f":CHANnel{channel}:BWLimit?", timeout=self.timeout),
-            "display": self.t.query(f":CHANnel{channel}:DISPlay?", timeout=self.timeout),
+            "display": _on_off(
+                self.t.query(f":CHANnel{channel}:DISPlay?", timeout=self.timeout)
+            ),
         }
 
     # ------------------------------------------------------------- 时基
@@ -259,6 +271,17 @@ class RigolMHO(Instrument):
         self._check_channel(channel)
         self.t.write(f":WAVeform:SOURce CHANnel{channel}")
         self.t.write(":WAVeform:FORMat WORD")   # 12 bit 仪器不能用 BYTE
+        # 回读校验:格式没生效的话,后面会把二进制当文本解析,得到一堆乱码
+        # MHO954 固件 00.01.00 回报的是数字编码(1 = WORD),不是字母,
+        # 所以校验不能只认 "WORD"。
+        fmt = self.t.query(":WAVeform:FORMat?", timeout=self.timeout).strip().upper()
+        if not (fmt.startswith("WORD") or fmt == "1"):
+            err = self.t.query(":SYSTem:ERRor?", timeout=self.timeout)
+            raise SettingMismatch(
+                f"波形格式未生效:期望 WORD(12 bit),回读 {fmt!r}。"
+                f"仪器错误队列:{err}。"
+                "若该型号只支持 BYTE,需改用 BYTE 并把 code offset 记为 128。"
+            )
         self.t.write(f":WAVeform:MODE {'RAW' if raw else 'NORMal'}")
 
         preamble = self.read_preamble()
@@ -284,14 +307,31 @@ class RigolMHO(Instrument):
         return self._decode(channel, preamble, b"".join(chunks))
 
     def _decode(self, channel: int, preamble: Preamble, body: bytes) -> Waveform:
-        fmt = preamble.format.upper()
+        fmt = str(preamble.format).upper()
+        points = preamble.points or len(body)
+
         if fmt.startswith("WORD"):
             usable = len(body) - (len(body) % 2)
             codes = list(struct.unpack(f"<{usable // 2}H", body[:usable]))
         elif fmt.startswith("BYTE"):
             codes = list(body)
+        elif fmt.startswith("ASC"):
+            codes = [
+                int(float(v)) for v in body.decode("ascii", "replace").split(",") if v.strip()
+            ]
         else:
-            codes = [int(float(v)) for v in body.decode("ascii", "replace").split(",") if v.strip()]
+            # 部分固件用数字编码回报格式(MHO954 固件 00.01.00:1 = WORD)。
+            # 与其猜数字含义,不如用「块字节数 ÷ 点数」反推字宽 —— 这是物理事实,
+            # 与固件怎么命名无关。
+            if points and len(body) >= 2 * points:
+                codes = list(struct.unpack(f"<{points}H", body[: 2 * points]))
+            elif points and len(body) >= points:
+                codes = list(body[:points])
+            else:
+                raise TransportError(
+                    f"无法解码波形:格式字段 {preamble.format!r} 无法识别,"
+                    f"且块长度 {len(body)} 字节与点数 {points} 不匹配。前导码:{preamble}"
+                )
 
         y_inc = preamble.y_increment
         volts = [(c - preamble.y_origin - preamble.y_reference) * y_inc for c in codes]
