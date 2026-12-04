@@ -5,8 +5,13 @@ instrument for offline testing.
 
 Currently supports the **RIGOL MHO954** oscilloscope over LAN (raw socket, port
 5555) or USB (USBTMC), together with waveform feature extraction and a
-compressed CSV data store. Signal generator and programmable power supply
-drivers will follow the same layout once hardware is selected.
+compressed CSV data store.
+
+The bench also uses a **RIGOL DG5071** signal generator (single channel, 70 MHz)
+and a **RIGOL DP1308A** triple-output power supply. Their protocols are
+documented and their drivers will follow the same layout; only the oscilloscope
+is implemented so far. All three instruments offer LAN, so a single switch is
+enough to put the whole bench on the network.
 
 Nothing outside the Python standard library is required. Python 3.10+.
 
@@ -47,6 +52,7 @@ src/scpikit/
   instruments/         one subdirectory per device class, one file per model
     base.py            Identity and the Instrument contract
     scope/             MHO954 driver, simulated instrument, CLI probe, SCPI notes
+                       (generator/ and psu/ to follow for the DG5071 and DP1308A)
 scripts/scope_probe.py runnable without installing
 tests/                 33 tests, all against the simulated instrument
 ```
