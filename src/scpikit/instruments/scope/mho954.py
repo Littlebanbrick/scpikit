@@ -27,6 +27,22 @@ from ..base import Identity, Instrument
 DEFAULT_CHUNK_POINTS = 100_000
 
 
+def _as_float(raw: str, command: str) -> float:
+    """把回读文本转成数值。解析失败时给出能定位问题的信息。
+
+    裸 ``ValueError`` 毫无用处 —— 它不告诉你是哪条指令、回了什么。
+    最常见的原因是**应答错位**(拿到上一条指令的答案),所以提示里点名这一条。
+    """
+    try:
+        return float(raw)
+    except ValueError as exc:
+        raise InstrumentError(
+            f"{command} 的回读不是数值:{raw!r}。"
+            "若回的是另一条指令的答案,说明传输层应答错位,"
+            "检查链式查询的值个数是否与请求一致。"
+        ) from exc
+
+
 def _on_off(value: object) -> str:
     """把开关类回读统一成 ``"ON"`` / ``"OFF"``。
 
@@ -71,7 +87,7 @@ class RigolMHO(Instrument):
         """读仪器错误队列。空队列返回 ``'0,"No error"'``。"""
         return self.t.query(":SYSTem:ERRor?", timeout=self.timeout)
 
-    # ------------------------------------------------------------- 通道
+
     def set_channel(
         self,
         channel: int,
@@ -84,61 +100,70 @@ class RigolMHO(Instrument):
         display: bool | None = None,
         verify: bool = True,
     ) -> None:
-        """设置模拟通道。``scale`` 单位为 V/div,``offset`` 单位为 V。"""
+        """设置模拟通道。``scale`` 单位为 V/div,``offset`` 单位为 V。
+
+        所有设置合成**一条**消息发送,回读校验也合成**一次**链式查询。
+        实测该型号支持链式设置与链式查询(应答为一行、分号隔开)。
+        """
         self._check_channel(channel)
+        commands: list[str] = []
+        checks: list[tuple[str, float, str, float | None]] = []
+
         if display is not None:
-            self.t.write(f":CHANnel{channel}:DISPlay {'ON' if display else 'OFF'}")
+            commands.append(f":CHANnel{channel}:DISPlay {'ON' if display else 'OFF'}")
         if coupling is not None:
-            self.t.write(f":CHANnel{channel}:COUPling {coupling.upper()}")
+            commands.append(f":CHANnel{channel}:COUPling {coupling.upper()}")
         if probe is not None:
-            self.t.write(f":CHANnel{channel}:PROBe {probe:g}")
+            commands.append(f":CHANnel{channel}:PROBe {probe:g}")
         if bwlimit is not None:
             # 20M 带宽限制:测噪声时打开,避免把示波器自己的噪声算进去
-            self.t.write(f":CHANnel{channel}:BWLimit {bwlimit.upper()}")
+            commands.append(f":CHANnel{channel}:BWLimit {bwlimit.upper()}")
         if scale is not None:
-            self.t.write(f":CHANnel{channel}:SCALe {scale:.6e}")
+            commands.append(f":CHANnel{channel}:SCALe {scale:.6e}")
+            checks.append((f":CHANnel{channel}:SCALe?", scale, f"CH{channel} 垂直档位", None))
         if offset is not None:
-            self.t.write(f":CHANnel{channel}:OFFSet {offset:.6e}")
+            commands.append(f":CHANnel{channel}:OFFSet {offset:.6e}")
+            checks.append(
+                (f":CHANnel{channel}:OFFSet?", offset, f"CH{channel} 垂直偏移", 1e-3)
+            )
 
-        if verify:
-            if scale is not None:
+        if not commands:
+            return
+        self.t.write_many(commands)
+
+        if verify and checks:
+            values = self.t.query_many([item[0] for item in checks])
+            for (command, expected, what, absolute_tol), actual in zip(checks, values):
                 self._verify(
-                    float(self.t.query(f":CHANnel{channel}:SCALe?", timeout=self.timeout)),
-                    scale, f"CH{channel} 垂直档位",
-                )
-            if offset is not None:
-                self._verify(
-                    float(self.t.query(f":CHANnel{channel}:OFFSet?", timeout=self.timeout)),
-                    offset, f"CH{channel} 垂直偏移", absolute_tol=1e-3,
+                    _as_float(actual, command), expected, what, absolute_tol=absolute_tol
                 )
 
     def _query_float(self, command: str) -> float:
-        """回读一个数值。解析失败时给出一条能定位问题的信息。
-
-        裸 ``ValueError`` 毫无用处 —— 它不告诉你是哪条指令、回了什么。
-        最常见的原因是**应答错位**(拿到上一条指令的答案),所以提示里点名这一条。
-        """
-        raw = self.t.query(command, timeout=self.timeout)
-        try:
-            return float(raw)
-        except ValueError as exc:
-            raise InstrumentError(
-                f"{command} 的回读不是数值:{raw!r}。"
-                "若回的是另一条指令的答案,说明传输层应答错位(USB 通道常见),"
-                "检查是否存在预读。"
-            ) from exc
+        return _as_float(self.t.query(command, timeout=self.timeout), command)
 
     def get_channel(self, channel: int) -> dict[str, object]:
+        """一次链式查询读回六项(原先要 6 次往返)。"""
         self._check_channel(channel)
+        ch = channel
+        names = ("scale", "offset", "coupling", "probe", "bwlimit", "display")
+        values = self.t.query_many(
+            [
+                f":CHANnel{ch}:SCALe?",
+                f":CHANnel{ch}:OFFSet?",
+                f":CHANnel{ch}:COUPling?",
+                f":CHANnel{ch}:PROBe?",
+                f":CHANnel{ch}:BWLimit?",
+                f":CHANnel{ch}:DISPlay?",
+            ]
+        )
+        raw = dict(zip(names, values))
         return {
-            "scale_v_per_div": self._query_float(f":CHANnel{channel}:SCALe?"),
-            "offset_v": self._query_float(f":CHANnel{channel}:OFFSet?"),
-            "coupling": self.t.query(f":CHANnel{channel}:COUPling?", timeout=self.timeout),
-            "probe": self._query_float(f":CHANnel{channel}:PROBe?"),
-            "bwlimit": self.t.query(f":CHANnel{channel}:BWLimit?", timeout=self.timeout),
-            "display": _on_off(
-                self.t.query(f":CHANnel{channel}:DISPlay?", timeout=self.timeout)
-            ),
+            "scale_v_per_div": _as_float(raw["scale"], f":CHANnel{ch}:SCALe?"),
+            "offset_v": _as_float(raw["offset"], f":CHANnel{ch}:OFFSet?"),
+            "coupling": raw["coupling"],
+            "probe": _as_float(raw["probe"], f":CHANnel{ch}:PROBe?"),
+            "bwlimit": raw["bwlimit"],
+            "display": _on_off(raw["display"]),
         }
 
     # ------------------------------------------------------------- 时基
@@ -190,24 +215,49 @@ class RigolMHO(Instrument):
         probe: float = 1.0,
         bwlimit: str | None = None,
     ) -> dict[str, object]:
-        """一次性把台架调到一个已知、可复现的测量状态。
+        """把台架一次性调到已知、可复现的测量状态。
 
-        顺序有意为之:先关掉用不到的通道(4 通道全开会让每通道
-        采样率降到 1 GSa/s),再定时基与存储深度,最后设垂直档位。
+        全部设置压成**一条**消息发送,关键项用**一次**链式查询回读校验。
+        先发 ``:STOP``:让随后的一次单次采集从确定的停止态开始。
+        (曾以为运行中改档位会触发 ``-200``,实测证伪 —— 那是错误队列里
+        历史遗留的陈旧条目,与改档位无关。详见 ``docs/排错.md``。)
         """
+        commands: list[str] = [":STOP"]
         for ch in (1, 2, 3, 4):
-            self.t.write(f":CHANnel{ch}:DISPlay {'ON' if ch in channels else 'OFF'}")
-        self.t.write(":TIMebase:MODE MAIN")
-        self.set_acquire(memory_depth=memory_depth)
-        self.set_timebase(timebase_scale)
+            commands.append(f":CHANnel{ch}:DISPlay {'ON' if ch in channels else 'OFF'}")
+        commands.append(":TIMebase:MODE MAIN")
+        commands.append(f":ACQuire:MDEPth {int(memory_depth)}")
+        commands.append(f":TIMebase:MAIN:SCALe {timebase_scale:.6e}")
         for ch in channels:
-            self.set_channel(
-                ch,
-                scale=vertical_scale,
-                offset=0.0,
-                coupling=coupling,
-                probe=probe,
-                bwlimit=bwlimit,
+            commands.extend(
+                [
+                    f":CHANnel{ch}:SCALe {vertical_scale:.6e}",
+                    f":CHANnel{ch}:OFFSet 0.000000e+00",
+                    f":CHANnel{ch}:COUPling {coupling.upper()}",
+                    f":CHANnel{ch}:PROBe {probe:g}",
+                ]
+            )
+            if bwlimit is not None:
+                commands.append(f":CHANnel{ch}:BWLimit {bwlimit.upper()}")
+        self.t.write_many(commands)
+
+        # 关键项一次回读校验:档位与存储深度错了,整批数据都不可比
+        check_cmds = [":ACQuire:MDEPth?", ":TIMebase:MAIN:SCALe?"]
+        for ch in channels:
+            check_cmds.append(f":CHANnel{ch}:SCALe?")
+        values = self.t.query_many(check_cmds)
+        actual_depth = int(float(values[0]))
+        if actual_depth != int(memory_depth):
+            raise SettingMismatch(
+                f"存储深度未生效:设定 {memory_depth},回读 {actual_depth}。"
+                "部分档位仪器会静默取最接近的合法值。"
+            )
+        self._verify(_as_float(values[1], ":TIMebase:MAIN:SCALe?"), timebase_scale, "时基档位")
+        for ch, value in zip(channels, values[2:]):
+            self._verify(
+                _as_float(value, f":CHANnel{ch}:SCALe?"),
+                vertical_scale,
+                f"CH{ch} 垂直档位",
             )
         return self.snapshot(channels=channels)
 

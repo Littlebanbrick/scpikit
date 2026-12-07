@@ -71,6 +71,8 @@ class FakeRigolTransport(BaseTransport):
 
         self._trigger_polls_needed = trigger_polls
         self._trigger_poll_count = 0
+        # 错误队列是 FIFO,每次 :SYSTem:ERRor? 只取出一条(与真机一致)
+        self.error_queue: list[str] = []
 
         self.commands: list[str] = []   # 收到的每一条指令(便于断言)
         self._pending = bytearray()
@@ -81,12 +83,19 @@ class FakeRigolTransport(BaseTransport):
         if not command:
             return
         self.commands.append(command)
-        if self._respond:
-            reply = self._dispatch(command)
-            # 波形数据是二进制块,文本指令是 str,两种都要能回出去
-            self._pending += reply if isinstance(reply, bytes) else reply.encode(
-                "ascii", "replace"
-            )
+        if not self._respond:
+            return
+        # 链式指令:按 ';' 拆开逐条执行,查询结果用 ';' 拼成一行(与真机一致)
+        parts = [part.strip() for part in command.split(";") if part.strip()]
+        texts: list[str] = []
+        for part in parts:
+            reply = self._dispatch(part)
+            if isinstance(reply, bytes):      # 波形数据是二进制块,不参与拼接
+                self._pending += reply
+            elif reply.strip():
+                texts.append(reply.strip())
+        if texts:
+            self._pending += (";".join(texts) + "\n").encode("ascii", "replace")
 
     def _recv(self, timeout: float) -> bytes:
         if self._pending:
@@ -193,6 +202,8 @@ class FakeRigolTransport(BaseTransport):
 
         # ---- 系统
         if top.startswith("SYST") and len(tokens) > 1 and tokens[1].startswith("ERR"):
+            if self.error_queue:
+                return self.error_queue.pop(0) + "\n"
             return '0,"No error"\n'
 
         # ---- 通道

@@ -76,6 +76,35 @@ class BaseTransport(abc.ABC):
         self.write(command)
         return self.read_line(timeout)
 
+    def write_many(self, commands: list[str], timeout: float = DEFAULT_TIMEOUT) -> None:
+        """把多条设置合成一条消息发送(SCPI 用 `;` 串联)。
+
+        实测 MHO954:**链式设置各项都会生效**。但要注意收益有限 —— 仪器是
+        **逐条执行**的,每条仍有约 30 ms 处理时间。链式省掉的是往返,不是处理。
+        """
+        if not commands:
+            return
+        self.write(";".join(commands), timeout=timeout)
+
+    def query_many(
+        self, commands: list[str], timeout: float = DEFAULT_TIMEOUT
+    ) -> list[str]:
+        """一次问多项,返回按顺序拆开的回读值。
+
+        实测 MHO954 的应答是**一行、分号隔开**。
+        值个数对不上时立刻报错,绝不错位赋值 —— 错位的数值比没有数值更危险。
+        """
+        if not commands:
+            return []
+        line = self.query(";".join(commands), timeout=timeout)
+        parts = [part.strip() for part in line.split(";")]
+        if len(parts) != len(commands):
+            raise TransportError(
+                f"链式查询回读了 {len(parts)} 项,期望 {len(commands)} 项:{line!r}。"
+                f"该型号可能不支持这条指令链式查询,请退回逐条查询。"
+            )
+        return parts
+
     def query_block(self, command: str, timeout: float = DEFAULT_TIMEOUT) -> bytes:
         """发送查询并读回一个 IEEE 488.2 块。"""
         self.write(command)
