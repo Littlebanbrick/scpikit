@@ -576,7 +576,52 @@ class TestRangeLimitsWithNumericFormat(unittest.TestCase):
         self.assertEqual(self._read(False).code_max, 65535)
 
 
+# ---------------------------------------------------------------- 前导码点数不可信
+class ZeroPointsFake(FakeRigolTransport):
+    """照抄真机行为:``NORMal`` 模式下前导码把点数报成 0。"""
+
+    def _preamble_text(self) -> str:
+        text = super()._preamble_text()
+        parts = text.strip().split(",")
+        parts[2] = "0"
+        return ",".join(parts) + "\n"
+
+
+class TestPreamblePointsUntrusted(unittest.TestCase):
+    """驱动不能依赖前导码的点数。
+
+    真机实测:模值 10000、通道开着、MODE=NORM,而前导码里 points 是 **0**。
+    照它去算会直接判"没有可读数据",把一条正常波形当成故障。
+    """
+
+    def _driver(self) -> tuple[RigolMHO, ZeroPointsFake]:
+        fake = ZeroPointsFake(
+            memory_depth=10_000, timebase_scale=1e-3,
+            amplitude_v=0.2, numeric_format=True,
+        )
+        driver = RigolMHO(fake)
+        driver.set_acquire(memory_depth=10_000)
+        driver.set_timebase(1e-3)
+        return driver, fake
+
+    def test_screen_read_ignores_zero_points(self) -> None:
+        driver, _ = self._driver()
+        wave = driver.read_waveform(1)
+        self.assertGreater(wave.points, 0, "屏上数据应读回实际长度,而不是 0")
+        self.assertAlmostEqual(max(abs(v) for v in wave.volts), 0.2, delta=0.01)
+
+    def test_raw_read_falls_back_to_memory_depth(self) -> None:
+        driver, _ = self._driver()
+        wave = driver.read_waveform(1, raw=True)
+        self.assertEqual(wave.points, 10_000, "点数不可信时应退回存储深度")
+
+    def test_code_max_still_16bit(self) -> None:
+        driver, _ = self._driver()
+        self.assertEqual(driver.read_waveform(1).code_max, 65535)
+
+
 if __name__ == "__main__":
+
 
 
 

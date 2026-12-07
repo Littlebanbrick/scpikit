@@ -98,6 +98,7 @@ class RigolMHO(Instrument):
         self.readback_tolerance = readback_tolerance
         self.timeout = timeout
         self._identity: Identity | None = None
+        self._last_preamble_text: str = ""
 
     # ------------------------------------------------------------- 基础
     def identify(self) -> Identity:
@@ -328,6 +329,35 @@ class RigolMHO(Instrument):
         return snap
 
     # ------------------------------------------------------------- 触发
+    def auto_trigger_level(self, channel: int = 1, dwell: float = 0.2) -> dict[str, float]:
+        """先自由采集看一眼波形,再把触发电平设到高低电平的中点。
+
+        **不要凭猜测设触发电平。** 实测踩过:探头补偿方波是 0 → 3 V 的方波,
+        把触发电平设成 0 V 正好压在底边上,信号永远跨不过去,状态一直是 ``WAIT``,
+        看起来像"探头没信号",其实是触发电平选错了。
+
+        做法:切到 AUTO 扫描自由采样,读一屏波形,取 (min+max)/2 作为电平。
+        """
+        self.t.write(":TRIGger:SWEep AUTO")
+        self.t.write(":RUN")
+        time.sleep(dwell)
+        self.t.write(":STOP")
+        wave = self.read_waveform(channel)
+        if wave.points == 0:
+            raise InvalidMeasurement(f"CH{channel} 自由采集没有数据,检查接线")
+        low = min(wave.volts)
+        high = max(wave.volts)
+        mid = (low + high) / 2.0
+        self.t.write(f":TRIGger:EDGE:SOURce CHANnel{channel}")
+        self.t.write(f":TRIGger:EDGE:LEVel {mid:.6e}")
+        return {"low_v": low, "high_v": high, "mid_v": mid, "amplitude_v": high - low}
+
+    def auto_trigger_level_at(self, channel: int, reference: float) -> float:
+        """把触发电平设到已知参考电平(例如中值)。"""
+        self.t.write(f":TRIGger:EDGE:SOURce CHANnel{channel}")
+        self.t.write(f":TRIGger:EDGE:LEVel {reference:.6e}")
+        return reference
+
     def single_capture(
         self,
         *,
@@ -367,7 +397,8 @@ class RigolMHO(Instrument):
 
     # ------------------------------------------------------------- 读波形
     def read_preamble(self) -> Preamble:
-        return Preamble.parse(self.t.query(":WAVeform:PREamble?", timeout=self.timeout))
+        self._last_preamble_text = self.t.query(":WAVeform:PREamble?", timeout=self.timeout)
+        return Preamble.parse(self._last_preamble_text)
 
     def read_waveform(
         self,
@@ -380,42 +411,55 @@ class RigolMHO(Instrument):
         """读取一条波形。
 
         ``raw=False`` 读屏幕数据(约 1 kpts,快,适合调试);
-        ``raw=True`` 读全部存储深度,按 ``chunk_points`` 分块传输 ——
-        一次读 100 Mpts 会撑爆缓冲区并让仪器超时,必须分块。
+        ``raw=True`` 读全部存储深度,按 ``chunk_points`` 分块传输。
+
+        **不依赖前导码里的点数。** 实测该固件在 ``NORMal`` 模式下把 ``points``
+        报成 **0**(而存储深度是正常的 10000),照它去算会直接判"没有数据"。
+        屏上数据就发一次 ``:WAVeform:DATA?`` 读回多少算多少;RAW 模式若点数不可信,
+        改用 ``:ACQuire:MDEPth?`` 作为长度。
         """
         self._check_channel(channel)
         self.t.write(f":WAVeform:SOURce CHANnel{channel}")
         self.t.write(":WAVeform:FORMat WORD")   # 12 bit 仪器不能用 BYTE
-        # 回读校验:格式没生效的话,后面会把二进制当文本解析,得到一堆乱码
-        # MHO954 固件 00.01.00 回报的是数字编码(1 = WORD),不是字母,
-        # 所以校验不能只认 "WORD"。
+        # 回读校验:格式没生效的话,后面会把二进制当文本解析,得到一堆乱码。
+        # 注意 MHO954 固件 00.01.00 回报的是数字编码(1 = WORD),不是字母。
         fmt = self.t.query(":WAVeform:FORMat?", timeout=self.timeout).strip().upper()
         if not (fmt.startswith("WORD") or fmt == "1"):
             err = self.t.query(":SYSTem:ERRor?", timeout=self.timeout)
             raise SettingMismatch(
-                f"波形格式未生效:期望 WORD(12 bit),回读 {fmt!r}。"
-                f"仪器错误队列:{err}。"
-                "若该型号只支持 BYTE,需改用 BYTE 并把 code offset 记为 128。"
+                f"波形格式未生效:期望 WORD(12 bit),回读 {fmt!r}。仪器错误队列:{err}"
             )
         self.t.write(f":WAVeform:MODE {'RAW' if raw else 'NORMal'}")
 
         preamble = self.read_preamble()
+
+        if not raw:
+            body = self.t.query_block(":WAVeform:DATA?", timeout=timeout)
+            if not body:
+                raise InvalidMeasurement(
+                    f"CH{channel} 屏上数据为空。前导码:{self._last_preamble_text!r}"
+                )
+            return self._decode(channel, preamble, body)
+
         total = preamble.points
         if total <= 0:
-            raise InvalidMeasurement(f"CH{channel} 没有可读数据(存储深度为 0?)")
+            # 点数不可信时退回存储深度
+            total = int(float(self.t.query(":ACQuire:MDEPth?", timeout=self.timeout)))
+        if total <= 0:
+            raise InvalidMeasurement(
+                f"CH{channel} 无法确定记录长度。前导码:{self._last_preamble_text!r}、"
+                f"MODE={self.t.query(':WAVeform:MODE?', timeout=self.timeout)!r}"
+            )
 
         chunks: list[bytes] = []
         start = 1
         while start <= total:
             stop = min(start + chunk_points - 1, total)
-            if raw:
-                self.t.write(f":WAVeform:STARt {start}")
-                self.t.write(f":WAVeform:STOP {stop}")
+            self.t.write(f":WAVeform:STARt {start}")
+            self.t.write(f":WAVeform:STOP {stop}")
             body = self.t.query_block(":WAVeform:DATA?", timeout=timeout)
             if not body:
-                raise TransportError(
-                    f"CH{channel} 在 {start}..{stop} 区间读回空块"
-                )
+                raise TransportError(f"CH{channel} 在 {start}..{stop} 区间读回空块")
             chunks.append(body)
             start = stop + 1
 
@@ -423,6 +467,8 @@ class RigolMHO(Instrument):
 
     def _decode(self, channel: int, preamble: Preamble, body: bytes) -> Waveform:
         fmt = str(preamble.format).upper()
+        if fmt == "1":          # 实测:固件 00.01.00 用数字编码,1 = WORD
+            fmt = "WORD"
         points = preamble.points or len(body)
         code_max = 65535
 
