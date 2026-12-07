@@ -17,14 +17,15 @@ import unittest
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[1] / "src"))
 
 from scpikit.errors import InvalidMeasurement, SettingMismatch, TransportError  # noqa: E402
-from scpikit.features import (  # noqa: E402
+from scpikit.features import (
+    clipping_metrics,  # noqa: E402
     clipping_metrics,
     find_minus_3db,
     measure_gain,
     project_tone,
 )
 from scpikit.instruments.base import Identity
-from scpikit.instruments.scope.mho954 import RigolMHO
+from scpikit.instruments.scope.mho954 import MEMORY_DEPTHS, RigolMHO, snap_memory_depth
 from scpikit.waveform import Preamble, Waveform  # noqa: E402
 from scpikit.store import WaveformStore, new_trial  # noqa: E402
 from scpikit.instruments.scope.fake import FakeRigolTransport
@@ -502,7 +503,82 @@ class TestErrorQueue(unittest.TestCase):
         self.assertEqual(RigolMHO(fake).drain_errors(), [])
 
 
+# ---------------------------------------------------------------- 存储深度白名单
+class TestMemoryDepthWhitelist(unittest.TestCase):
+    """存储深度只能取枚举档位。给 20000 这种值,真机会向下改成 10000 并报 -222。"""
+
+    def test_snap_rounds_up_to_legal_value(self) -> None:
+        self.assertEqual(snap_memory_depth(20_000), 100_000)
+        self.assertEqual(snap_memory_depth(10_000), 10_000)
+        self.assertEqual(snap_memory_depth(500), 1_000)
+        self.assertEqual(snap_memory_depth(150_000), 1_000_000)
+
+    def test_snap_clamps_at_upper_bound(self) -> None:
+        self.assertEqual(snap_memory_depth(200_000_000), MEMORY_DEPTHS[-1])
+
+    def test_set_acquire_never_writes_illegal_depth(self) -> None:
+        """驱动自己先吸附,所以仪器永远不会见到非法值。"""
+        fake = FakeRigolTransport(memory_depth=10_000, timebase_scale=1e-3)
+        RigolMHO(fake).set_acquire(memory_depth=20_000)
+        self.assertEqual(int(fake.acquire["mdepth"]), 100_000)
+        self.assertEqual(fake.error_queue, [], "不应触发 -222")
+
+    def test_instrument_rejects_illegal_depth_with_222(self) -> None:
+        """未经吸附直接写非法值时,复现真机行为:钳位 + -222。"""
+        fake = FakeRigolTransport(memory_depth=10_000, timebase_scale=1e-3)
+        fake.write(":ACQuire:MDEPth 20000")
+        self.assertEqual(int(fake.acquire["mdepth"]), 10_000)
+        self.assertIn("-222", fake.error_queue[0])
+
+    def test_configure_snaps_and_succeeds(self) -> None:
+        fake = FakeRigolTransport(memory_depth=10_000, timebase_scale=1e-3)
+        snap = RigolMHO(fake).configure_for_measurement(
+            channels=(1,), vertical_scale=0.2, timebase_scale=1e-3, memory_depth=20_000
+        )
+        self.assertEqual(snap["memory_depth"], 100_000)
+        self.assertEqual(fake.error_queue, [])
+
+
+# ---------------------------------------------------------------- 量程边界
+class TestRangeLimitsWithNumericFormat(unittest.TestCase):
+    """固件用数字回报格式时,量程边界不能退化成 8 bit 的上限。
+
+    真机 bug 重现:格式字段是 "1"(WORD),而旧代码用 format.startswith("WORD")
+    判断位宽,于是取 255 当上限,算出的"天花板"低于全部样本,
+    一条正常正弦被判成 100% 削顶。
+    """
+
+    def _read(self, numeric: bool):
+        fake = FakeRigolTransport(
+            memory_depth=10_000, timebase_scale=1e-3, channel_scale=0.2,
+            signal_freq=1_000.0, amplitude_v=0.5, numeric_format=numeric,
+        )
+        driver = RigolMHO(fake)
+        driver.set_acquire(memory_depth=10_000)
+        driver.set_timebase(1e-3)
+        return driver.read_waveform(1, raw=True)
+
+    def test_ceiling_matches_word_range(self) -> None:
+        for numeric in (False, True):
+            wave = self._read(numeric)
+            # 0.2 V/div × 8 格 = 1.6 V 满量程,共 ±0.8 V
+            self.assertAlmostEqual(wave.v_ceiling, 0.8, delta=0.01)
+            self.assertAlmostEqual(wave.v_floor, -0.8, delta=0.01)
+
+    def test_clean_sine_not_flagged_as_clipping(self) -> None:
+        for numeric in (False, True):
+            wave = self._read(numeric)
+            metrics = clipping_metrics(wave)
+            self.assertEqual(metrics["at_ceiling"], 0.0)
+            self.assertEqual(metrics["at_floor"], 0.0)
+
+    def test_code_max_reflects_decoded_width(self) -> None:
+        self.assertEqual(self._read(False).code_max, 65535)
+
+
 if __name__ == "__main__":
+
+
 
 
     unittest.main(verbosity=2)

@@ -17,6 +17,8 @@ import time
 from ...errors import TransportError
 from ...transport.base import BaseTransport
 
+from .mho954 import MEMORY_DEPTHS
+
 _FULL_SCALE_DIVS = 8.0   # 垂直方向 8 格
 _TIME_DIVS = 10.0        # 水平方向 10 格
 _SCREEN_POINTS = 1000    # NORMal 模式下的屏幕点数
@@ -42,6 +44,7 @@ class FakeRigolTransport(BaseTransport):
         auto_sweep: bool = False,
         honor_scale: bool = True,
         honor_memory_depth: bool = True,
+        numeric_format: bool = False,
         respond: bool = True,
     ) -> None:
         super().__init__()
@@ -50,6 +53,7 @@ class FakeRigolTransport(BaseTransport):
         self._auto_sweep = auto_sweep
         self._honor_scale = honor_scale
         self._honor_memdepth = honor_memory_depth
+        self._numeric_format = numeric_format
 
         self.channels: dict[int, dict[str, object]] = {
             n: {"scale": channel_scale, "offset": 0.0, "coupling": "DC",
@@ -246,7 +250,15 @@ class FakeRigolTransport(BaseTransport):
                 if is_query:
                     return f"{self.acquire['mdepth']}\n"
                 if self._honor_memdepth:
-                    self.acquire["mdepth"] = _parse_depth(arg)
+                    wanted = _parse_depth(arg)
+                    # 真机行为:向下钳位到最近的合法档位,并往错误队列塞一条 -222。
+                    # 注意这里**刻意不用** snap_memory_depth —— 那是驱动侧的向上吸附,
+                    # 与仪器行为相反;假仪器要模仿的是仪器。
+                    legal = [d for d in MEMORY_DEPTHS if d <= wanted]
+                    clamped = legal[-1] if legal else MEMORY_DEPTHS[0]
+                    if clamped != wanted:
+                        self.error_queue.append('-222,"Data out of range"')
+                    self.acquire["mdepth"] = clamped
                 return ""
             if field.startswith("SRAT"):
                 return f"{self.sample_rate():.6e}\n"
@@ -360,6 +372,9 @@ class FakeRigolTransport(BaseTransport):
         channel = int(self.wave["source"])
         y_inc, y_org, y_ref = self._y_scale(channel)
         fmt = "WORD" if str(self.wave["format"]).upper().startswith("WORD") else "BYTE"
+        if self._numeric_format:
+            # 真机固件 00.01.00 回报数字编码:1 = WORD
+            fmt = "1" if fmt == "WORD" else "0"
         fields: list[object] = [
             fmt,
             "NORM",

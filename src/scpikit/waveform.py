@@ -65,6 +65,11 @@ class Waveform:
     volts: list[float]
     preamble: Preamble
     codes: list[int] = field(default_factory=list, repr=False)
+    # 编码上限:由解码方按实际位宽填入(16 bit → 65535,8 bit → 255)。
+    # **不能从 preamble.format 字符串推断** —— 有的固件回报数字编码
+    # (MHO954 固件 00.01.00 回报 "1" 表示 WORD),按字符串判断会误用 8 bit 的上限,
+    # 于是算出的量程边界整体偏低,把一条正常波形判成"100% 削顶"。
+    code_max: int = _WORD_MAX
 
     @property
     def points(self) -> int:
@@ -77,13 +82,17 @@ class Waveform:
     @property
     def v_floor(self) -> float:
         """本档量程对应的最低可编码电压,用来判断是否削底。"""
-        top = _WORD_MAX if self.preamble.format.upper().startswith("WORD") else _BYTE_MAX
-        return (0 - self.preamble.y_origin - self.preamble.y_reference) * self.preamble.y_increment
+        return (
+            (0 - self.preamble.y_origin - self.preamble.y_reference) * self.preamble.y_increment
+        )
 
     @property
     def v_ceiling(self) -> float:
-        top = _WORD_MAX if self.preamble.format.upper().startswith("WORD") else _BYTE_MAX
-        return (top - self.preamble.y_origin - self.preamble.y_reference) * self.preamble.y_increment
+        """本档量程对应的最高可编码电压,用来判断是否削顶。"""
+        return (
+            (self.code_max - self.preamble.y_origin - self.preamble.y_reference)
+            * self.preamble.y_increment
+        )
 
     def stats(self) -> dict[str, float]:
         n = self.points

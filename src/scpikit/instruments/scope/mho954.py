@@ -26,6 +26,34 @@ from ..base import Identity, Instrument
 
 DEFAULT_CHUNK_POINTS = 100_000
 
+# 存储深度**不是任意值**,只能从这批档位里取(实测 1k~100M 全部精确生效)。
+# 给了不在表里的值(例如 20000),仪器会静默改成最近的合法值并报 -222,"Data out of range"。
+MEMORY_DEPTHS: tuple[int, ...] = (
+    1_000,
+    10_000,
+    100_000,
+    1_000_000,
+    10_000_000,
+    25_000_000,
+    50_000_000,
+    100_000_000,
+)
+
+
+def snap_memory_depth(requested: int) -> int:
+    """把请求的存储深度吸附到合法的、**不小于**请求值的最近档位。
+
+    仪器只接受 ``MEMORY_DEPTHS`` 里的档位:给 20000 这种值,它会**向下**改成
+    10000 并往错误队列塞一条 ``-222,"Data out of range"``。
+
+    这里刻意**与仪器相反,向上吸附**(20000 → 100000):少采一点就是分辨率损失、
+    会直接进测量误差;多采一点只是传输慢些。这个差异是故意的,改动前先想清楚。
+    """
+    for depth in MEMORY_DEPTHS:
+        if depth >= requested:
+            return depth
+    return MEMORY_DEPTHS[-1]
+
 
 def _as_float(raw: str, command: str) -> float:
     """把回读文本转成数值。解析失败时给出能定位问题的信息。
@@ -214,13 +242,14 @@ class RigolMHO(Instrument):
         if acquire_type is not None:
             self.t.write(f":ACQuire:TYPE {acquire_type.upper()}")
         if memory_depth is not None:
-            self.t.write(f":ACQuire:MDEPth {int(memory_depth)}")
+            self.t.write(f":ACQuire:MDEPth {snap_memory_depth(int(memory_depth))}")
         if verify and memory_depth is not None:
+            expected = snap_memory_depth(int(memory_depth))
             actual = int(float(self.t.query(":ACQuire:MDEPth?", timeout=self.timeout)))
-            if actual != int(memory_depth):
+            if actual != expected:
                 raise SettingMismatch(
-                    f"存储深度未生效:设定 {memory_depth},回读 {actual}。"
-                    "有些档位仪器不支持,会静默取最接近的合法值。"
+                    f"存储深度未生效:设定 {memory_depth}(吸附为 {expected}),回读 {actual}。"
+                    f"合法档位只有 {list(MEMORY_DEPTHS)}。"
                 )
 
     def configure_for_measurement(
@@ -245,7 +274,8 @@ class RigolMHO(Instrument):
         for ch in (1, 2, 3, 4):
             commands.append(f":CHANnel{ch}:DISPlay {'ON' if ch in channels else 'OFF'}")
         commands.append(":TIMebase:MODE MAIN")
-        commands.append(f":ACQuire:MDEPth {int(memory_depth)}")
+        snapped_depth = snap_memory_depth(int(memory_depth))
+        commands.append(f":ACQuire:MDEPth {snapped_depth}")
         commands.append(f":TIMebase:MAIN:SCALe {timebase_scale:.6e}")
         for ch in channels:
             commands.extend(
@@ -266,10 +296,10 @@ class RigolMHO(Instrument):
             check_cmds.append(f":CHANnel{ch}:SCALe?")
         values = self.t.query_many(check_cmds)
         actual_depth = int(float(values[0]))
-        if actual_depth != int(memory_depth):
+        if actual_depth != snapped_depth:
             raise SettingMismatch(
-                f"存储深度未生效:设定 {memory_depth},回读 {actual_depth}。"
-                "部分档位仪器会静默取最接近的合法值。"
+                f"存储深度未生效:设定 {memory_depth}(吸附为 {snapped_depth}),"
+                f"回读 {actual_depth}。合法档位只有 {list(MEMORY_DEPTHS)}。"
             )
         self._verify(_as_float(values[1], ":TIMebase:MAIN:SCALe?"), timebase_scale, "时基档位")
         for ch, value in zip(channels, values[2:]):
@@ -394,12 +424,14 @@ class RigolMHO(Instrument):
     def _decode(self, channel: int, preamble: Preamble, body: bytes) -> Waveform:
         fmt = str(preamble.format).upper()
         points = preamble.points or len(body)
+        code_max = 65535
 
         if fmt.startswith("WORD"):
             usable = len(body) - (len(body) % 2)
             codes = list(struct.unpack(f"<{usable // 2}H", body[:usable]))
         elif fmt.startswith("BYTE"):
             codes = list(body)
+            code_max = 255
         elif fmt.startswith("ASC"):
             codes = [
                 int(float(v)) for v in body.decode("ascii", "replace").split(",") if v.strip()
@@ -412,6 +444,7 @@ class RigolMHO(Instrument):
                 codes = list(struct.unpack(f"<{points}H", body[: 2 * points]))
             elif points and len(body) >= points:
                 codes = list(body[:points])
+                code_max = 255
             else:
                 raise TransportError(
                     f"无法解码波形:格式字段 {preamble.format!r} 无法识别,"
@@ -423,8 +456,14 @@ class RigolMHO(Instrument):
         x_inc = preamble.x_increment
         x_org = preamble.x_origin
         time_axis = [x_org + i * x_inc for i in range(len(volts))]
-        return Waveform(channel=channel, time=time_axis, volts=volts,
-                        preamble=preamble, codes=codes)
+        return Waveform(
+            channel=channel,
+            time=time_axis,
+            volts=volts,
+            preamble=preamble,
+            codes=codes,
+            code_max=code_max,
+        )
 
     # ------------------------------------------------------------- 内部
     @staticmethod
