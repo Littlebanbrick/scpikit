@@ -329,6 +329,41 @@ class RigolMHO(Instrument):
         return snap
 
     # ------------------------------------------------------------- 触发
+    def acquire_screen(
+        self, channel: int = 1, dwells: tuple[float, ...] = (0.3, 0.5, 0.8, 1.2)
+    ) -> Waveform:
+        """**不依赖触发**地采一屏数据:反复 ``:RUN`` → ``:STOP`` 直到拿到非空波形。
+
+        实测这台仪器的行为(见 ``scripts/acquire_probe.py``):
+
+        * ``:RUN`` → ``:STOP`` **可用**,不需要信号跨过触发电平;
+        * ``:TRIGger:FORCe`` **不存在**(报 ``-100,"Command err"``);
+        * ``:SINGle`` 在拿不到触发时会**清空缓冲** —— 之后点数变 0,
+          看起来像"仪器坏了",其实是上一次采集被丢弃了。
+
+        所以凡是"测未知信号"的场合都必须走这条路,而不是 ``:SINGle``。
+        等待时间逐次加长:改过档位/时基之后,第一次往往还没采到就 STOP 了。
+        """
+        self.t.write(":TRIGger:SWEep AUTO")
+        last = ""
+        for dwell in dwells:
+            self.t.write(":RUN")
+            time.sleep(dwell)
+            self.t.write(":STOP")
+            time.sleep(0.05)
+            try:
+                wave = self.read_waveform(channel)
+            except (InvalidMeasurement, TransportError) as exc:
+                last = str(exc)
+                continue
+            if wave.points > 0:
+                return wave
+            last = "读回 0 点"
+        raise InvalidMeasurement(
+            f"CH{channel} 连续 {len(dwells)} 次自由采集都没拿到数据(最后一次:{last})。"
+            "检查:探头是否接好、通道是否显示、前面板是否停在 STOP。"
+        )
+
     def auto_trigger_level(self, channel: int = 1, dwell: float = 0.2) -> dict[str, float]:
         """先自由采集看一眼波形,再把触发电平设到高低电平的中点。
 
@@ -338,13 +373,8 @@ class RigolMHO(Instrument):
 
         做法:切到 AUTO 扫描自由采样,读一屏波形,取 (min+max)/2 作为电平。
         """
-        self.t.write(":TRIGger:SWEep AUTO")
-        self.t.write(":RUN")
-        time.sleep(dwell)
-        self.t.write(":STOP")
-        wave = self.read_waveform(channel)
-        if wave.points == 0:
-            raise InvalidMeasurement(f"CH{channel} 自由采集没有数据,检查接线")
+        del dwell  # 保留参数兼容旧调用;实际等待由 acquire_screen 的逐次加长策略决定
+        wave = self.acquire_screen(channel)
         low = min(wave.volts)
         high = max(wave.volts)
         mid = (low + high) / 2.0

@@ -42,23 +42,26 @@ def pick(value: float, ladder) -> float:
             return step
     return sorted(ladder)[-1]
 
-
 def capture(scope: RigolMHO, channel: int, probe: float, vertical: float, timebase: float):
     """配好通道与时基后采一次。
 
-    **触发电平不猜**:先让驱动自由采集看一眼波形,把电平设到高低中点。
+    触发电平不猜:先让驱动自由采集看一眼波形,把电平设到高低中点。
     探头补偿方波是 0→3 V 这种不对称波形,电平设 0 会永远等不到触发。
     """
     scope.set_channel(channel, scale=vertical, offset=0.0, probe=probe, coupling="DC")
     scope.set_acquire(memory_depth=10_000)
     scope.set_timebase(timebase)
+
+    # 不用 :SINGle —— 拿不到触发时它会清空缓冲(实测)。改用不依赖触发的采集。
     info = scope.auto_trigger_level(channel)
-    if info["amplitude_v"] < 1e-4:
+    if info["amplitude_v"] < 0.05:
         raise AfeLabError(
-            "CH%d 上量不到信号(峰峰值 < 0.1 mV)—— 检查探头针尖是否勾住补偿端子、"
-            "地夹是否夹住接地柱" % channel
+            "CH%d 上只有噪声:峰峰值 %.4f V,而探头补偿方波应在 1~3 V 量级。"
+            "请检查:前面板是否有探头补偿方波端子(画方波符号的 BNC 座)与接地柱;"
+            "针尖是否勾住端子、鳄鱼夹是否夹在接地柱;探头 BNC 是否插紧在 CH%d 上。"
+            % (channel, info["amplitude_v"], channel)
         )
-    scope.single_capture(timeout=5.0, edge_source=channel, edge_level=info["mid_v"])
+    scope.acquire_screen(channel)          # 触发电平已设好,再正式采一次
     return scope.read_waveform(channel, raw=True)
 
 
@@ -102,10 +105,10 @@ def auto_capture(scope: RigolMHO, channel: int, probe: float):
     scope.set_acquire(memory_depth=10_000)
     scope.set_timebase(pick(1e-3, TIMEBASES))
     probe_info = scope.auto_trigger_level(channel)
-    if probe_info["amplitude_v"] < 1e-4:
+    if probe_info["amplitude_v"] < 0.05:
         raise AfeLabError(
-            "CH%d 上量不到信号 —— 检查探头针尖是否勾住示波器前面板的补偿方波端子、"
-            "鳄鱼夹是否夹住旁边的接地柱" % channel
+            "CH%d 上只有噪声:峰峰值 %.4f V —— 探头补偿方波应在 1~3 V 量级"
+            % (channel, probe_info["amplitude_v"])
         )
     peak = max(abs(probe_info["low_v"]), abs(probe_info["high_v"]))
     vertical = pick(max(peak / 2.5, 1e-3), LADDER)
@@ -139,7 +142,10 @@ def main(argv: list[str] | None = None) -> int:
             mr = square_metrics(wave_r.volts, wave_r.sample_rate)
             print(f"  PROBe=1   : Vpp = {m1['vpp']:.4f} V")
             print(f"  PROBe={args.probe:g} : Vpp = {mr['vpp']:.4f} V")
-            if m1["vpp"] > 1e-6:
+            if m1["vpp"] < 0.05 or mr["vpp"] < 0.05:
+                print("  ❌ 两次读数都在噪声量级(< 50 mV),比值无意义 —— 探头上没有信号")
+                failure += 1
+            elif m1["vpp"] > 1e-6:
                 ratio = mr["vpp"] / m1["vpp"]
                 print(f"  比值 = {ratio:.3f}(期望约 {args.probe:g})")
                 if abs(ratio - args.probe) > args.probe * 0.05:
