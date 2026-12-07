@@ -150,7 +150,12 @@ def main(argv: list[str] | None = None) -> int:
             ident = driver.identify()
             print(f"*IDN?  {ident.raw}")
             print(f"       model={ident.model} serial={ident.serial} fw={ident.firmware}")
-            print(f"error  {driver.check_errors()}")
+            stale = driver.drain_errors()
+            if stale:
+                # 历史遗留的错误不该让本次运行看起来"刚出错"
+                print(f"error  (清除了 {len(stale)} 条历史错误,最新一条:{stale[-1]})")
+            else:
+                print('error  0,"No error"')
             if args.capture:
                 return run_capture(driver, args)
         except InvalidMeasurement as exc:

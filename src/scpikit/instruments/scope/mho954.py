@@ -84,10 +84,29 @@ class RigolMHO(Instrument):
         return self._identity
 
     def check_errors(self) -> str:
-        """读仪器错误队列。空队列返回 ``'0,"No error"'``。"""
+        """读**一条**仪器错误。空队列返回 ``'0,"No error"'``。
+
+        注意队列是 FIFO,每次只取出一条。想确认"当前是否干净",用 :meth:`drain_errors`。
+        """
         return self.t.query(":SYSTem:ERRor?", timeout=self.timeout)
 
+    def drain_errors(self, limit: int = 200) -> list[str]:
+        """清空错误队列,返回所有历史错误。
 
+        必须这样做才能判断"当前有没有出错":队列是 FIFO 且每条查询只取一条,
+        若只读一次,一条几周前留下的错误会让之后每一次检查都像"刚刚出错"。
+        实测就遇到过队列里积了 17 条 ``-200``,导致命令行工具一启动就误报。
+        """
+        errors: list[str] = []
+        for _ in range(limit):
+            reply = self.check_errors().strip()
+            if reply.startswith("0,") or not reply:
+                return errors
+            errors.append(reply)
+        errors.append(f"(错误条数超过 {limit},可能仍在持续产生错误)")
+        return errors
+
+    # ------------------------------------------------------------- 通道
     def set_channel(
         self,
         channel: int,

@@ -474,8 +474,15 @@ def run(args: argparse.Namespace) -> int:
 
         # 先把原始设置读下来。之后无论哪个阶段抛异常,finally 都会还原 ——
         # 诊断中途崩溃却把仪器留在半路,比不测更糟。
+        stale_errors = driver.drain_errors()
+        if stale_errors:
+            print(
+                f"  ! 清除了 {len(stale_errors)} 条历史错误(最新:{stale_errors[-1]})",
+                file=sys.stderr,
+            )
         state = read_state(driver)
         raw["state"] = state
+        raw["stale_errors"] = stale_errors
 
         counter = {"n": 0}
 
