@@ -394,5 +394,115 @@ class TestStore(unittest.TestCase):
             self.assertEqual([r["index"] for r in store.iter_manifest()], [0, 1, 2])
 
 
+# ---------------------------------------------------------------- 链式指令
+class TestChainedCommands(unittest.TestCase):
+    """链式指令的实测依据(MHO954):设置会被逐条执行、查询回一行分号分隔。
+
+    这一组测试是针对一个真实盲区补的:此前驱动每次回读都要 N 次往返,
+    改成链式后若应答拆分出错,会静默地把值赋给错误字段。
+    """
+
+    def test_query_many_splits_on_semicolon(self) -> None:
+        fake = FakeRigolTransport(memory_depth=1_000, timebase_scale=1e-3)
+        values = fake.query_many(
+            [":CHANnel1:SCALe?", ":CHANnel1:COUPling?", ":CHANnel1:DISPlay?"]
+        )
+        self.assertEqual(len(values), 3)
+        self.assertAlmostEqual(float(values[0]), 0.5, places=6)
+        self.assertEqual(values[1], "DC")
+        self.assertEqual(values[2], "ON")
+
+    def test_query_many_rejects_count_mismatch(self) -> None:
+        """回读项数与请求不一致必须报错,不能错位赋值。"""
+        fake = FakeRigolTransport(memory_depth=1_000, timebase_scale=1e-3)
+        with self.assertRaises(TransportError):
+            fake.query_many([":CHANnel1:SCALe?", ":NOSuchCommand?"])
+
+    def test_write_many_sends_one_message(self) -> None:
+        fake = FakeRigolTransport(memory_depth=1_000, timebase_scale=1e-3)
+        before = len(fake.commands)
+        fake.write_many([":CHANnel1:SCALe 0.2", ":CHANnel1:OFFSet 0.1"])
+        self.assertEqual(len(fake.commands) - before, 1)
+        self.assertIn(";", fake.commands[-1])
+        self.assertAlmostEqual(float(fake.channels[1]["scale"]), 0.2, places=6)
+        self.assertAlmostEqual(float(fake.channels[1]["offset"]), 0.1, places=6)
+
+    def test_set_channel_is_one_write_plus_one_readback(self) -> None:
+        fake = FakeRigolTransport(memory_depth=1_000, timebase_scale=1e-3)
+        driver = RigolMHO(fake)
+        before = len(fake.commands)
+        driver.set_channel(1, scale=0.2, offset=0.1, coupling="DC", probe=10)
+        sent = fake.commands[before:]
+        self.assertEqual(len(sent), 2, f"期望 1 写 + 1 回读,实际 {sent}")
+        self.assertIn(";", sent[0])
+        self.assertIn(";", sent[1])
+
+    def test_get_channel_is_single_query(self) -> None:
+        fake = FakeRigolTransport(memory_depth=1_000, timebase_scale=1e-3)
+        driver = RigolMHO(fake)
+        before = len(fake.commands)
+        cfg = driver.get_channel(2)
+        sent = fake.commands[before:]
+        self.assertEqual(len(sent), 1, f"期望 1 次链式查询,实际 {sent}")
+        self.assertEqual(sent[0].count(";"), 5)   # 六项
+        self.assertAlmostEqual(float(cfg["scale_v_per_div"]), 0.5, places=6)
+        self.assertEqual(cfg["display"], "ON")
+
+    def test_configure_for_measurement_stops_first(self) -> None:
+        """先 STOP 再改档位 —— 实测运行中改档曾触发 -200 错误。"""
+        fake = FakeRigolTransport(memory_depth=1_000, timebase_scale=1e-3)
+        driver = RigolMHO(fake)
+        before = len(fake.commands)
+        driver.configure_for_measurement(
+            channels=(1, 2), vertical_scale=0.2, timebase_scale=1e-3, memory_depth=10_000
+        )
+        sent = fake.commands[before:]
+        self.assertTrue(sent[0].startswith(":STOP"), f"第一条应为 :STOP,实际 {sent[0]}")
+        self.assertIn(":CHANnel2:PROBe", sent[0], "设置应全部合并在第一条消息里")
+        self.assertTrue(sent[1].startswith(":ACQuire:MDEPth?"), "第二条应是回读校验")
+        self.assertIn(";", sent[1])
+        # 其后的查询来自 snapshot(),不影响上面的断言
+        self.assertAlmostEqual(float(fake.channels[1]["scale"]), 0.2, places=6)
+        self.assertEqual(int(fake.acquire["mdepth"]), 10_000)
+
+    def test_configure_rejects_depth_mismatch(self) -> None:
+        fake = FakeRigolTransport(
+            memory_depth=10_000, timebase_scale=1e-3, honor_memory_depth=False
+        )
+        driver = RigolMHO(fake)
+        with self.assertRaises(SettingMismatch):
+            driver.configure_for_measurement(
+                channels=(1,), vertical_scale=0.2, timebase_scale=1e-3,
+                memory_depth=100_000,
+            )
+
+
+# ---------------------------------------------------------------- 错误队列
+class TestErrorQueue(unittest.TestCase):
+    """:SYSTem:ERRor? 是 FIFO,每次只取一条。只读一次会误判"刚出错"。"""
+
+    def test_single_read_only_pops_one(self) -> None:
+        fake = FakeRigolTransport(memory_depth=1_000, timebase_scale=1e-3)
+        fake.error_queue = ['-200,"Command execute failed"', '-113,"Undefined header"']
+        driver = RigolMHO(fake)
+        self.assertIn("-200", driver.check_errors())
+        self.assertIn("-113", driver.check_errors())
+        self.assertTrue(driver.check_errors().startswith("0,"))
+
+    def test_drain_returns_all_history_then_clean(self) -> None:
+        fake = FakeRigolTransport(memory_depth=1_000, timebase_scale=1e-3)
+        fake.error_queue = [f'-200,"Command execute failed"' for _ in range(17)]
+        driver = RigolMHO(fake)
+        errors = driver.drain_errors()
+        self.assertEqual(len(errors), 17, "应清空全部历史错误")
+        self.assertEqual(driver.drain_errors(), [], "清空后再清应为空")
+
+    def test_drain_on_clean_queue(self) -> None:
+        fake = FakeRigolTransport(memory_depth=1_000, timebase_scale=1e-3)
+        self.assertEqual(RigolMHO(fake).drain_errors(), [])
+
+
 if __name__ == "__main__":
+
+
     unittest.main(verbosity=2)
