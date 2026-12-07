@@ -1,7 +1,10 @@
 """连接层:把一次 SCPI 会话抽象成 write / query / query_block。
 
-当前只支持 LAN raw socket —— 三台仪器(RIGOL MHO954 / DG5071 / DP1308A)都带
-以太网口,一台交换机即可全部接入,不需要 USB。
+只支持 LAN raw socket(``TcpTransport``):TCP 上直接跑 SCPI 文本。
+MHO954 用 5555、SDG3162X 用 5025。
+
+(曾为只支持 VXI-11 的 DP1308A 实现过一个 ONC RPC 客户端。该机已弃用、
+换为支持 raw socket 的 DP2031,相关代码一并删除,需要时从 git 历史取回。)
 
 USB USBTMC 的实现曾经存在,但因应答错位无法稳定工作而删除(原因见
 `docs/排错.md` 的「为什么只走 LAN」)。若确有需要恢复:

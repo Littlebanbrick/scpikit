@@ -9,8 +9,8 @@ store. LAN only: every instrument on the bench has an Ethernet port, so a single
 switch covers all of them.
 
 The bench also uses a **Siglent SDG3162X** signal generator (2 channels, 160 MHz,
-16-bit, THD 0.075% at 10 Hz-20 kHz) and a **RIGOL DP1308A** triple-output power
-supply. All three instruments offer LAN, so a single switch puts the whole bench
+16-bit, THD 0.075% at 10 Hz-20 kHz) and a **RIGOL DP2031** triple-output power
+supply (32 V/3 A, 32 V/3 A, 6 V/5 A). All three instruments offer LAN, so a single switch puts the whole bench
 on the network; note that the generator speaks a different SCPI dialect
 (comma-separated key/value pairs, port 5025) from the two RIGOL units.
 
@@ -53,7 +53,7 @@ src/scpikit/
     base.py            Identity and the Instrument contract
     scope/             MHO954 driver, simulated instrument, CLI probe, SCPI notes
     generator/         SDG3162X driver and simulated instrument
-                       (psu/ to follow for the DP1308A)
+                       (psu/ to follow for the DP2031)
 scripts/scope_probe.py runnable without installing
 tests/                 58 tests, all against simulated instruments
 ```
