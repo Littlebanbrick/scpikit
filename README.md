@@ -8,11 +8,11 @@ port 5555), together with waveform feature extraction and a compressed CSV data
 store. LAN only: every instrument on the bench has an Ethernet port, so a single
 switch covers all of them.
 
-The bench also uses a **RIGOL DG5071** signal generator (single channel, 70 MHz)
-and a **RIGOL DP1308A** triple-output power supply. Their protocols are
-documented and their drivers will follow the same layout; only the oscilloscope
-is implemented so far. All three instruments offer LAN, so a single switch is
-enough to put the whole bench on the network.
+The bench also uses a **Siglent SDG3162X** signal generator (2 channels, 160 MHz,
+16-bit, THD 0.075% at 10 Hz-20 kHz) and a **RIGOL DP1308A** triple-output power
+supply. All three instruments offer LAN, so a single switch puts the whole bench
+on the network; note that the generator speaks a different SCPI dialect
+(comma-separated key/value pairs, port 5025) from the two RIGOL units.
 
 Nothing outside the Python standard library is required. Python 3.10+.
 
@@ -52,9 +52,10 @@ src/scpikit/
   instruments/         one subdirectory per device class, one file per model
     base.py            Identity and the Instrument contract
     scope/             MHO954 driver, simulated instrument, CLI probe, SCPI notes
-                       (generator/ and psu/ to follow for the DG5071 and DP1308A)
+    generator/         SDG3162X driver and simulated instrument
+                       (psu/ to follow for the DP1308A)
 scripts/scope_probe.py runnable without installing
-tests/                 33 tests, all against the simulated instrument
+tests/                 58 tests, all against simulated instruments
 ```
 
 Adding another oscilloscope model means adding one adapter file under
