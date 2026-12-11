@@ -74,6 +74,46 @@ Written in Chinese; updated in place, each ending with a changelog.
 - [MHO954 SCPI notes](src/scpikit/instruments/scope/scpi_notes.md) — raw command list
   for this model, kept next to its driver.
 
+## Trial orchestration
+
+`scpikit.bench` turns "configure, measure, decide if the result is trustworthy,
+record it" into a single atomic call. It exists because letting an agent compose
+its own sequence produces log records where the configuration and the measurement
+disagree — which makes any later comparison meaningless.
+
+```python
+from scpikit.bench import Bench, TrialConfig, Stimulus, Acquisition, Bias
+
+bench = Bench(scope, generator, psu, store)      # drivers already connected
+record = bench.run_trial(TrialConfig(
+    stimulus=Stimulus(freq_hz=1_000, amplitude_vpp=0.2),
+    acquisition=Acquisition(channels=(1, 2), memory_depth=10_000),
+    bias=Bias(channel=1, voltage=3.3, current=0.1),
+    hardware={"gain_code": 4},                   # set externally; recorded verbatim
+))
+record.valid, record.features["gain"]
+```
+
+Notes on the contract:
+
+- **Validation lives in code**, not in documentation. An illegal configuration is
+  rejected with the legal range attached, and it does not consume experiment budget.
+- **Only semantic parameters are exposed** (`freq_hz`, not `:SOURce1:FREQ`). Raw SCPI
+  never reaches the caller, so the whitelist cannot be bypassed.
+- **`hardware` is recorded, not executed.** Circuit-side settings are applied through an
+  interface owned by the hardware/embedded workstream; this layer records what was claimed
+  so configuration and measurement stay traceable.
+- **Outputs are switched off in `finally`**, whatever happens.
+- `Budget(max_trials=..., max_wallclock_s=...)` implements the "same machine time"
+  fairness rule.
+
+Run one (or N) trial from the shell:
+
+```bash
+python3 scripts/trial_demo.py --scope 192.168.1.2 --gen 192.168.1.123 \
+    --psu 192.168.1.171 --bias-voltage 3.3 --repeat 5
+```
+
 ## AI-generated content
 
 This repository's code and documentation were largely written by an AI coding
