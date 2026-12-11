@@ -44,7 +44,11 @@ class FakeRigolTransport(BaseTransport):
         auto_sweep: bool = False,
         honor_scale: bool = True,
         honor_memory_depth: bool = True,
-        numeric_format: bool = False,
+        # 以下四项的默认值都照抄真机实测行为。曾经默认成"更规整"的形式,
+        # 结果驱动只在真机上翻车 —— 假仪器该模仿真机,包括它的怪脾气。
+        numeric_format: bool = True,      # 真机格式回读是数字 1(=WORD)
+        numeric_display: bool = True,      # 真机 DISPlay 回 1/0,不是 ON/OFF
+        normal_points_zero: bool = True,   # 真机 NORMal 模式前导码 points 报 0
         respond: bool = True,
     ) -> None:
         super().__init__()
@@ -54,6 +58,9 @@ class FakeRigolTransport(BaseTransport):
         self._honor_scale = honor_scale
         self._honor_memdepth = honor_memory_depth
         self._numeric_format = numeric_format
+        self._numeric_display = numeric_display
+        self._normal_points_zero = normal_points_zero
+        self._has_data = True
         # 真实 ADC 每帧都有 LSB 噪声。假仪器若每帧返回逐位相同的数据,
         # 驱动的"新鲜度校验"就无法通过 —— 而这正是真机暴露出来的行为差异。
         self._frame_noise = 0
@@ -225,6 +232,8 @@ class FakeRigolTransport(BaseTransport):
                 return "" if not is_query else "\n"
             if is_query:
                 value = self.channels[channel][key]
+                if key == "display" and self._numeric_display:
+                    return f"{'1' if str(value).upper() == 'ON' else '0'}\n"
                 return f"{value:.6e}\n" if isinstance(value, float) else f"{value}\n"
             self._apply_channel(channel, key, arg)
             return ""
@@ -280,14 +289,21 @@ class FakeRigolTransport(BaseTransport):
             if top in ("SING", "SINGLE"):
                 self.trigger["status"] = "WAIT"
                 self._trigger_poll_count = 0
+                # 真机行为:拿不到触发时会**清空缓冲**,之后点数变 0
+                self._has_data = False
             elif top == "RUN":
                 self.trigger["status"] = "RUN"
+                self._has_data = True
             else:
                 self.trigger["status"] = "STOP"
             return ""
 
         # ---- 触发
         if top.startswith("TRIG"):
+            if len(tokens) > 1 and tokens[-1].startswith("FORC"):
+                # 真机没有这条指令,报 -100
+                self.error_queue.append('-100,"Command err"')
+                return ""
             if len(tokens) > 1 and tokens[-1].startswith("STAT"):
                 if self._auto_sweep:
                     return "AUTO\n"
@@ -295,6 +311,7 @@ class FakeRigolTransport(BaseTransport):
                     self._trigger_poll_count += 1
                     if self._trigger_poll_count >= self._trigger_polls_needed:
                         self.trigger["status"] = "TD"
+                        self._has_data = True      # 触发后才有新数据
                 return f"{self.trigger['status']}\n"
             return ""
 
@@ -341,7 +358,11 @@ class FakeRigolTransport(BaseTransport):
             return ""
         if field.startswith("FORM"):
             if is_query:
-                return f"{self.wave['format']}\n"
+                fmt = str(self.wave["format"]).upper()
+                if self._numeric_format:
+                    # 真机 :WAVeform:FORMat? 也回数字编码:1 = WORD
+                    return f"{'1' if fmt.startswith('WORD') else '0'}\n"
+                return f"{fmt}\n"
             self.wave["format"] = arg.upper()
             return ""
         if field.startswith("MODE"):
@@ -355,7 +376,7 @@ class FakeRigolTransport(BaseTransport):
         if field.startswith("PREAM"):
             return self._preamble_text()
         if field.startswith("POIN"):
-            return f"{self.available_points()}\n" if is_query else ""
+            return f"{self.available_points() if self._has_data else 0}\n" if is_query else ""
         if field.startswith("STAR"):
             if is_query:
                 return f"{self.wave['start']}\n"
@@ -367,6 +388,8 @@ class FakeRigolTransport(BaseTransport):
             self.wave["stop"] = int(float(arg))
             return ""
         if field.startswith("DATA"):
+            if not self._has_data:
+                return ""
             start = int(self.wave["start"])
             stop = min(int(self.wave["stop"]), self.available_points())
             if stop < start:
@@ -381,10 +404,12 @@ class FakeRigolTransport(BaseTransport):
         if self._numeric_format:
             # 真机固件 00.01.00 回报数字编码:1 = WORD
             fmt = "1" if fmt == "WORD" else "0"
+        normal = not str(self.wave["mode"]).upper().startswith("RAW")
+        points_field = 0 if (normal and self._normal_points_zero) else self.available_points()
         fields: list[object] = [
             fmt,
             "NORM",
-            self.available_points(),
+            points_field,
             1,
             self._x_increment(),
             self._x_origin(),
@@ -393,7 +418,9 @@ class FakeRigolTransport(BaseTransport):
             y_org,
             y_ref,
         ]
-        parts = [v if isinstance(v, str) else f"{v:.9e}" for v in fields]
+        parts = [
+            v if isinstance(v, str) else ("0" if v == 0 else f"{v:.9e}") for v in fields
+        ]
         return ",".join(parts) + "\n"
 
     # ---------------------------------------------------------------- 测试辅助

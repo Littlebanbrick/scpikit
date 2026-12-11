@@ -223,7 +223,8 @@ class TestWaveformRead(unittest.TestCase):
         wave = driver.read_waveform(1)
         self.assertEqual(wave.points, 1000)
         self.assertAlmostEqual(wave.sample_rate, 1e5, delta=1.0)
-        self.assertTrue(wave.preamble.format.startswith("WORD"))
+        # 真机固件回数字编码 1(=WORD);波形解码靠块长度反推,不依赖这个字符串
+        self.assertIn(wave.preamble.format.upper(), ("1", "WORD"))
         # 10 个周期,幅值应能准确恢复
         amp, _ = project_tone(wave.volts, wave.sample_rate, 1_000.0)
         self.assertAlmostEqual(amp, 0.2, delta=0.004)
@@ -411,7 +412,7 @@ class TestChainedCommands(unittest.TestCase):
         self.assertEqual(len(values), 3)
         self.assertAlmostEqual(float(values[0]), 0.5, places=6)
         self.assertEqual(values[1], "DC")
-        self.assertEqual(values[2], "ON")
+        self.assertIn(values[2].upper(), ("1", "ON"), "真机 DISPlay 回 1/0")
 
     def test_query_many_rejects_count_mismatch(self) -> None:
         """回读项数与请求不一致必须报错,不能错位赋值。"""

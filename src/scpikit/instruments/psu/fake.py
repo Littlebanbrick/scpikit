@@ -99,6 +99,10 @@ class FakeDp2031(BaseTransport):
             tail = command.split(None, 1)[1].strip().upper()
             state["on"] = tail.endswith("ON")
             return ""
+        if upper.startswith(":VOLTAGE") or upper.startswith(":CURRENT"):
+            # 真机对这两种写法报 -109,而不是 -113
+            self.error_queue.append('-109,"Missing parameter"')
+            return ""
         if upper.startswith(":MEASURE:VOLT"):
             return f"{(state['voltage'] if state['on'] else 0.0):.4f}\n"
         if upper.startswith(":MEASURE:CURR"):
@@ -137,7 +141,7 @@ class FakeDp2031(BaseTransport):
         state = self.channels[channel]
         # 查询形如 ``:OUTPut:OVP:VALue? CH1`` —— 结尾是通道号,不是问号
         if "?" in command:
-            return f"{state[key]:.4f}\n"
+            return f"{state[key]:.3f}\n"
         value = command.split()[-1].split(",")[-1]
         try:
             state[key] = float(value)
