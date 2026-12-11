@@ -2,11 +2,14 @@
 
 from ..transport import BaseTransport
 from .base import Identity, Instrument
+from .psu import Dp2031, FakeDp2031
 from .scope import FakeRigolTransport, RigolMHO
 from .scope.mho954 import Waveform
 
 __all__ = [
     "BaseTransport",
+    "Dp2031",
+    "FakeDp2031",
     "FakeRigolTransport",
     "Identity",
     "Instrument",
