@@ -54,6 +54,9 @@ class FakeRigolTransport(BaseTransport):
         self._honor_scale = honor_scale
         self._honor_memdepth = honor_memory_depth
         self._numeric_format = numeric_format
+        # 真实 ADC 每帧都有 LSB 噪声。假仪器若每帧返回逐位相同的数据,
+        # 驱动的"新鲜度校验"就无法通过 —— 而这正是真机暴露出来的行为差异。
+        self._frame_noise = 0
 
         self.channels: dict[int, dict[str, object]] = {
             n: {"scale": channel_scale, "offset": 0.0, "coupling": "DC",
@@ -164,9 +167,12 @@ class FakeRigolTransport(BaseTransport):
         fmt = str(self.wave["format"]).upper()
         y_inc, y_org, y_ref = self._y_scale(channel)
 
+        self._frame_noise += 1
         codes: list[int] = []
         for i in range(start - 1, stop):
             raw = (self._volts(channel, i) - y_org) / y_inc + y_ref
+            # 每帧加一点确定性抖动:让"两帧完全相同"只可能来自旧缓冲
+            raw += ((i * 7 + self._frame_noise * 13) % 5) - 2
             if fmt.startswith("WORD"):
                 codes.append(max(0, min(65535, int(round(raw)))))
             else:

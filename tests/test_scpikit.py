@@ -620,7 +620,91 @@ class TestPreamblePointsUntrusted(unittest.TestCase):
         self.assertEqual(driver.read_waveform(1).code_max, 65535)
 
 
+# ---------------------------------------------------------------- 采集新鲜度
+class StaleScopeFake(FakeRigolTransport):
+    """永远返回同一帧 —— 模拟"示波器没有产生新采集"的真机故障。"""
+
+    def _waveform_bytes(self, start: int, stop: int) -> bytes:
+        self._frame_noise = 0          # 固定抖动,帧帧相同
+        return super()._waveform_bytes(start, stop)
+
+
+class FirstFrameStaleFake(FakeRigolTransport):
+    """把第一帧的抖动固定成一个特殊值,模拟"连接后缓冲区里躺着上一轮的旧帧"。"""
+
+    def _waveform_bytes(self, start: int, stop: int) -> bytes:
+        if not getattr(self, "_stale_served", False):
+            self._stale_served = True
+            saved = self._frame_noise
+            self._frame_noise = 999_983
+            try:
+                return super()._waveform_bytes(start, stop)
+            finally:
+                self._frame_noise = saved
+        return super()._waveform_bytes(start, stop)
+
+
+class TestFreshness(unittest.TestCase):
+    """``acquire_screen`` 必须证明拿到的是**新**采集。
+
+    真机踩过:通道上什么都没接,却连续读到同一个 500.852 mV 的旧帧,
+    而"点数 > 0"这个判据一路放行 —— 数据看着正常,全是错的。
+    """
+
+    def test_normal_scope_returns_fresh_frames(self) -> None:
+        fake = FakeRigolTransport(memory_depth=10_000, timebase_scale=1e-3, amplitude_v=0.1)
+        driver = RigolMHO(fake)
+        driver.set_acquire(memory_depth=10_000)
+        first = driver.acquire_screen(1)
+        second = driver.acquire_screen(1)
+        self.assertNotEqual(first.codes[:64], second.codes[:64], "两次采集应拿到不同的帧")
+
+    def test_stale_scope_raises_instead_of_returning_old_data(self) -> None:
+        """永远返回同一帧的示波器必须报错,绝不当成功返回。
+
+        注意它连"首次读取的基线"都建立不起来 —— 两次预热帧就已经相同了。
+        """
+        fake = StaleScopeFake(memory_depth=10_000, timebase_scale=1e-3, amplitude_v=0.1)
+        driver = RigolMHO(fake)
+        driver.set_acquire(memory_depth=10_000)
+        with self.assertRaises(InvalidMeasurement) as ctx:
+            driver.acquire_screen(1, dwells=(0.001, 0.001, 0.001))
+        self.assertIn("新数据", str(ctx.exception))
+
+    def test_first_frame_is_discarded(self) -> None:
+        """首次读取没有对照基线,缓冲区里的旧帧必须被丢弃、重采一次。
+
+        真机实测:连接后第一次读拿到的是上一个会话留下的 500 mV,而后续几次是噪声。
+        """
+        reference = FirstFrameStaleFake(
+            memory_depth=10_000, timebase_scale=1e-3, amplitude_v=0.1
+        )
+        # 直接调传输层的块读取来拿到那一帧"旧数据"(不能用驱动的 read_waveform,
+        # 因为它会先设格式/模式,那一步也会消耗掉这个假仪器的"首帧")
+        reference.write(":WAVeform:SOURce CHANnel1")
+        reference.write(":WAVeform:FORMat WORD")
+        reference.write(":WAVeform:MODE NORMal")
+        stale_codes = list(reference.query_block(":WAVeform:DATA?"))[:128:2]
+
+        fresh_fake = FirstFrameStaleFake(
+            memory_depth=10_000, timebase_scale=1e-3, amplitude_v=0.1
+        )
+        driver = RigolMHO(fresh_fake)
+        driver.set_acquire(memory_depth=10_000)
+        got = driver.acquire_screen(1, dwells=(0.001, 0.001))
+        self.assertNotEqual(list(got.codes[:64]), list(stale_codes), "不应返回那一帧旧数据")
+
+    def test_fake_produces_different_frames(self) -> None:
+        """假仪器必须模拟 ADC 噪声:每帧不同,否则新鲜度校验无法通过。"""
+        fake = FakeRigolTransport(memory_depth=10_000, timebase_scale=1e-3, amplitude_v=0.1)
+        driver = RigolMHO(fake)
+        driver.set_acquire(memory_depth=10_000)
+        frames = [driver.read_waveform(1, raw=True).codes[:64] for _ in range(3)]
+        self.assertEqual(len({tuple(f) for f in frames}), 3, "三帧应互不相同")
+
+
 if __name__ == "__main__":
+
 
 
 

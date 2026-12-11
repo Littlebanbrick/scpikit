@@ -55,6 +55,14 @@ def snap_memory_depth(requested: int) -> int:
     return MEMORY_DEPTHS[-1]
 
 
+def _frame_signature(codes: list[int]) -> int:
+    """给一帧数据算个整数指纹。同一帧重复读会给出相同指纹。"""
+    if not codes:
+        return 0
+    # 采样前 64 个码 + 全部码的和,足以区分,且比整体哈希便宜
+    return hash((tuple(codes[:64]), sum(codes) & 0xFFFFFFFF, len(codes)))
+
+
 def _as_float(raw: str, command: str) -> float:
     """把回读文本转成数值。解析失败时给出能定位问题的信息。
 
@@ -99,6 +107,8 @@ class RigolMHO(Instrument):
         self.timeout = timeout
         self._identity: Identity | None = None
         self._last_preamble_text: str = ""
+        # 每通道上一帧的指纹,用来判断新采集是否真的换了数据
+        self._last_frame: dict[int, int] = {}
 
     # ------------------------------------------------------------- 基础
     def identify(self) -> Identity:
@@ -330,7 +340,7 @@ class RigolMHO(Instrument):
 
     # ------------------------------------------------------------- 触发
     def acquire_screen(
-        self, channel: int = 1, dwells: tuple[float, ...] = (0.3, 0.5, 0.8, 1.2)
+        self, channel: int = 1, dwells: tuple[float, ...] = (0.1, 0.3, 0.6, 1.2)
     ) -> Waveform:
         """**不依赖触发**地采一屏数据:反复 ``:RUN`` → ``:STOP`` 直到拿到非空波形。
 
@@ -343,6 +353,9 @@ class RigolMHO(Instrument):
 
         所以凡是"测未知信号"的场合都必须走这条路,而不是 ``:SINGle``。
         等待时间逐次加长:改过档位/时基之后,第一次往往还没采到就 STOP 了。
+
+        首次等待取 0.1 s 而不是更长:一次采集本身只有几十毫秒(1 ms/div、10k 点),
+        多等纯属浪费 —— 实测把它从 0.3 s 降到 0.1 s 能省下约 0.2 s/trial。
         """
         self.t.write(":TRIGger:SWEep AUTO")
         last = ""
@@ -356,12 +369,30 @@ class RigolMHO(Instrument):
             except (InvalidMeasurement, TransportError) as exc:
                 last = str(exc)
                 continue
-            if wave.points > 0:
-                return wave
-            last = "读回 0 点"
+            if wave.points == 0:
+                last = "读回 0 点"
+                continue
+            # **必须证明这一帧是新的。** 只判断"点数 > 0"是不够的:
+            # 旧缓冲同样点数 > 0,于是陈旧数据会被当成新采集返回。
+            # 实测踩过 —— 通道上什么都没接,却连续 6 次读到同一个 500 mV 的旧帧,
+            # 而当时所有判据都显示"正常"。
+            signature = _frame_signature(wave.codes)
+            baseline = self._last_frame.get(channel)
+            if baseline is None:
+                # **首次读取没有对照基线**:缓冲区里可能躺着上一轮的旧帧
+                # (实测:连接后第一次读,拿到了上一个会话留下的 500 mV)。
+                # 先记下这一帧、再采一次,那次才有比较对象。
+                self._last_frame[channel] = signature
+                last = "首次读取,无对照基线,重采一次"
+                continue
+            if signature == baseline:
+                last = "读到与上一帧完全相同的数据(示波器没有产生新采集)"
+                continue
+            self._last_frame[channel] = signature
+            return wave
         raise InvalidMeasurement(
-            f"CH{channel} 连续 {len(dwells)} 次自由采集都没拿到数据(最后一次:{last})。"
-            "检查:探头是否接好、通道是否显示、前面板是否停在 STOP。"
+            f"CH{channel} 连续 {len(dwells)} 次都没有拿到新数据(最后一次:{last})。"
+            "可能是示波器停在 STOP 且 :RUN 未生效、或前面板处于冻结状态。"
         )
 
     def auto_trigger_level(self, channel: int = 1, dwell: float = 0.2) -> dict[str, float]:
