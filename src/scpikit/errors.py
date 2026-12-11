@@ -36,3 +36,14 @@ class InvalidMeasurement(AfeLabError):
 
     必须显式抛出而不是静默返回数据,否则智能体会学到假信息。
     """
+
+
+class BenchError(AfeLabError):
+    """台架编排层的错误。"""
+
+
+class ConfigRejected(BenchError):
+    """配置不合法。**必须带出合法范围** —— 调用方要据此修正,而不是靠猜。"""
+
+class BudgetExhausted(BenchError):
+    """实验预算(trial 数或墙钟时间)用尽。调用方应停止继续发起 trial。"""
