@@ -25,6 +25,9 @@ python3 scripts/scope_probe.py --fake --capture
 # Find the bench first: addresses are DHCP leases, they change
 python3 scripts/find_bench.py
 
+# Then check it read-only: who is using it, any stale errors, is it sane
+python3 scripts/bench_probe.py
+
 # Then run against whatever it found
 python3 scripts/bench_demo.py --mirror
 
@@ -52,6 +55,23 @@ to `--scope auto --gen auto`; a missing instrument raises with a message saying 
 was scanned and how to override it, and `scripts/find_bench.py` reports before a
 session starts (exit code 0 = all three found, 1 = one missing, 2 = none).
 
+`find_bench.py` answers "who is at which address"; **`bench_probe.py` answers "can the
+bench be used right now"** — and it is strictly read-only: no setting is changed, no
+output is switched, no acquisition is started (a test asserts that every command it
+sends is a query). That matters because the bench is often in use by someone else. It
+measures each instrument's round-trip latency, drains and reports the accumulated error
+queue, prints the current scope settings and every channel's setpoint against its
+measurement, and says out loud when an output is still on:
+
+```
+占用状态
+  ⚠ 输出还开着:发生器 CH1
+    台架正在被使用。本脚本只读,没有改动任何输出。
+```
+
+In code: `scpikit.diagnostics.bench_health(scope, generator, psu)` returns a
+`BenchReport` (`ok`, `busy`, `problems`, per-instrument `readings`).
+
 `--capture` prints one line per acquisition, which is all a human needs to see
 that data is flowing:
 
@@ -66,6 +86,7 @@ that data is flowing:
 src/scpikit/
   errors.py            exception types, one readable reason each
   discover.py          find the instruments: subnet scan + *IDN? classification
+  diagnostics.py       read-only bench health check: latency, stale errors, occupancy
   waveform.py          model-agnostic Waveform / Preamble structures
   features.py          tone projection, gain, phase, THD, clipping, -3 dB point
   bench.py             trial orchestration: config whitelist, budget, atomic trial
@@ -77,7 +98,7 @@ src/scpikit/
     generator/         SDG3162X driver and simulated instrument
     psu/               DP2031 driver and simulated instrument
 scripts/               runnable without installing (probes, verification, demos)
-tests/                 157 tests, all against simulated instruments
+tests/                 169 tests, all against simulated instruments
 ```
 
 Adding another oscilloscope model means adding one adapter file under

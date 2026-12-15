@@ -74,6 +74,22 @@ bench.scope.drain_errors()          # 启动先清历史错误
 命令行:上架前先跑 `python3 scripts/find_bench.py` 看谁在哪个地址上答话
 (退出码 0 = 三台齐全,1 = 缺台,2 = 一台都没有)。
 
+**再过一次只读体检**,确认三台都好、错误队列干净、有没有人正占着台架:
+
+```bash
+python3 scripts/bench_probe.py            # 只读:不改参数、不开输出、不启动采集
+```
+
+```python
+from scpikit.diagnostics import bench_health
+report = bench_health(bench.scope, bench.generator, bench.psu)
+report.ok, report.busy, report.problems   # 能不能用 / 有人在用 / 有故障
+```
+
+`report.busy` 为真表示**有输出还开着**(有人在用台架)。那不是故障,但意味着
+你现在跑 `run_trial` 会关掉别人的输出 —— 先等它空下来。体检本身
+**发出的每一条指令都是查询**,不会改动任何状态。
+
 **没有硬件时用假仪器**,接口一模一样(彩排、写代码、跑测试都用它):
 
 ```python
@@ -374,6 +390,8 @@ channel_stats(path)                         # 流式统计:mean/std/min/max/峰�
 
 ## 10. 不要做的事
 
+- ❌ **不要在别人占着台架时抢跑。** 先 `bench_probe.py` / `bench_health()`:
+  `busy` 为真说明有人正在用(输出还开着),`run_trial` 的 `finally` 会关掉他的输出。
 - ❌ **不要把仪器 IP 或端口写死在代码里。** 每次上架先用 `resolve_bench()` / `find_bench.py`
   现找:DHCP 会换地址,而且两个 RIGOL 都在 5555 上答话,靠地址猜角色迟早认错。
 - ❌ **不要 `:AUToscale` / 任何自动量程。** 档位不同的两批数据不可比,量化误差不同。
@@ -409,5 +427,6 @@ channel_stats(path)                         # 流式统计:mean/std/min/max/峰�
 
 | 日期 | 变更 |
 |---|---|
+| 2026-12-15 | 新增 §2 的只读体检(`scripts/bench_probe.py` / `diagnostics.bench_health`):`busy` 表示有输出开着即台架被占用;§10 加一条"不要在别人占着台架时抢跑"。 |
 | 2026-12-15 | 地址不写死:新增 `scpikit.discover`(`probe` / `discover` / `resolve_bench`)与 `scripts/find_bench.py`。§1 表格去掉硬编码 IP,§2 改为"先发现再连接",§10 加一条禁令 —— 两个 RIGOL 同端口,角色只能靠 `*IDN?` 型号认。 |
 | 2026-12-15 | 创建。面向做实验的智能体:Bench 接口与单位约定、record 与 features 字段表、有效性判据与失败处置表、预算、**原始 SCPI 逃生通道与四条铁律**、三台仪器已验证指令表、未覆盖子系统(FFT/数学运算)的探针协议、落盘与回放。 |
