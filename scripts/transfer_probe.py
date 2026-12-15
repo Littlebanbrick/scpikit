@@ -78,6 +78,8 @@ class ReadResult:
     blocks: list[BlockTiming] = field(default_factory=list)
     error: str = ""
     preamble_s: float = 0.0
+    #: 前导码里的真实采样间隔(秒/点)。存储深度 ÷ 窗口 应该等于它的倒数。
+    x_increment: float = 0.0
 
     @property
     def points_expected(self) -> int:
@@ -208,8 +210,9 @@ def read_range(
         scope.t.write(":WAVeform:MODE RAW")
 
         t0 = time.perf_counter()
-        scope.read_preamble()
+        preamble = scope.read_preamble()
         result.preamble_s = time.perf_counter() - t0
+        result.x_increment = float(getattr(preamble, "x_increment", 0.0) or 0.0)
 
         position = start
         while position <= stop:
@@ -334,10 +337,14 @@ def save_probe(scope: RigolMHO) -> dict[str, object]:
         try:
             t0 = time.perf_counter()
             scope.t.write(command)
+            entry["first_status"] = scope.t.query(":SAVE:STATus?", timeout=10.0).strip()
             done, waited = _wait_done(SAVE_TIMEOUT_S)
             entry["seconds"] = round(time.perf_counter() - t0, 3)
             entry["completed"] = done
             entry["polled_s"] = round(waited, 3)
+            # 0.05 s 写完 2500 万点在物理上不可能 —— 必须查错误队列,
+            # 否则"完成"两个字会把一条静默失效当成好消息
+            entry["errors_after"] = scope.drain_errors()
         except AfeLabError as exc:
             entry["error"] = f"{type(exc).__name__}: {exc}"
         out[key] = entry
@@ -372,6 +379,55 @@ def parallel_connection_probe(host: str, port: int, first: TcpTransport) -> dict
         return {"accepted": False, "error": f"{type(exc).__name__}: {exc}"}
 
 
+def parallel_read_test(
+    host: str, port: int, chunk_points: int, window_stop: int,
+    channels: tuple[int, ...] = (1, 2), timeout: float = 180.0,
+) -> dict[str, object]:
+    """两条独立连接**同时**读两路,与串行比墙钟。
+
+    第二步已经确认第二条 TCP 连接会被接受;能不能真的并行,还得看示波器
+    的 SCPI 服务端是否同时服务两个 DATA? 请求。若服务端内部排队,墙钟不变。
+    """
+    import threading
+
+    results: dict[int, ReadResult] = {}
+    transports = [TcpTransport(host, port=port) for _ in channels]
+
+    def worker(channel: int, transport: TcpTransport) -> None:
+        try:
+            driver = RigolMHO(transport)
+            results[channel] = read_range(driver, channel, 1, window_stop, chunk_points,
+                                          block_timeout=timeout, label=f"parallel-ch{channel}")
+        except AfeLabError as exc:
+            failed = ReadResult(label=f"parallel-ch{channel}", channel=channel,
+                                start=1, stop=window_stop, chunk_points=chunk_points)
+            failed.error = f"{type(exc).__name__}: {exc}"
+            results[channel] = failed
+
+    thread_wall = time.perf_counter()
+    threads = [threading.Thread(target=worker, args=(ch, t))
+               for ch, t in zip(channels, transports)]
+    try:
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join()
+    finally:
+        for transport in transports:
+            transport.close()
+    wall = time.perf_counter() - thread_wall
+
+    serial = sum(r.total_s for r in results.values())
+    return {
+        "chunk_points": chunk_points,
+        "window_points": window_stop,
+        "wall_s": round(wall, 3),
+        "serial_sum_s": round(serial, 3),
+        "speedup": round(serial / wall, 2) if wall > 0 else None,
+        "errors": [r.error for r in results.values() if r.error],
+    }
+
+
 # --------------------------------------------------------------------- 报告
 def render(report: dict[str, object]) -> str:
     lines: list[str] = []
@@ -400,6 +456,14 @@ def render(report: dict[str, object]) -> str:
     ft = report["first_touch"]                    # type: ignore[assignment]
     add(f"  STOP 后读 1 000 点:{ft['seconds']:.3f} s")
     add(f"  → {'⚠ 几十秒量级:像是一次性的仪器内部暂存' if ft['seconds'] > 5 else '很快:没有一次性暂存,55 s 另有出处'}")
+
+    pre = report.get("preamble") or {}
+    if pre:
+        add(f"  采样间隔核对:前导码 x_increment={pre.get('x_increment')} s/点 "
+            f"→ {pre.get('preamble_sample_rate_hz')} Sa/s;"
+            f"按 深度/(10×时基)= {pre.get('expected_sample_rate_hz')} Sa/s;"
+            f"仪器回读 {pre.get('reported_sample_rate_hz')} Sa/s"
+            + ("  ⚠ 三者不一致,要查" if pre.get("mismatch") else "  ✓ 一致"))
 
     add()
     add("## 1b. 小块往返开销(1 000 点/块 × 10 块)")
@@ -450,16 +514,29 @@ def render(report: dict[str, object]) -> str:
                 add(f"  {label}:❌ {entry['error']}")
             else:
                 add(f"  {label}:{entry.get('seconds')} s"
-                    f"({'已完成' if entry.get('completed') else '超时未完成'})")
+                    f"({'已完成' if entry.get('completed') else '超时未完成'})"
+                    f"  首次状态 {entry.get('first_status')!r}")
+                if entry.get("errors_after"):
+                    add(f"      ⚠ 保存后错误队列:{entry['errors_after']}")
+                seconds = entry.get("seconds") or 0.0
+                if seconds < 1.0 and label.startswith("内存"):
+                    add("      ⚠ 不到 1 s 就'完成' —— 2500 万点在物理上写不完,"
+                        "这一条要当'未证实',不是好消息")
     smb = report["smb"]                           # type: ignore[assignment]
     add(f"  SMB 子系统:CONState?={smb.get('con_state')}  SERVerpath?={smb.get('server_path')}")
 
     add()
-    add("## 5. 并发连接(两个通道能否并行读)")
+    add("## 5. 并发连接与并行读")
     accepted = report["parallel"].get("accepted")
-    verdict = {True: "接受 —— 可以试两路并行", False: "拒绝 —— 只能串行",
-               None: "未测"}[accepted]
+    verdict = {True: "接受", False: "拒绝", None: "未测"}[accepted]
     add(f"  第二条 TCP 连接:{verdict}  {report['parallel']}")
+    pr = report.get("parallel_read") or {}
+    if pr:
+        add(f"  两路并行读(块 {pr.get('chunk_points'):,},{pr.get('window_points'):,} 点):"
+            f"墙钟 {pr.get('wall_s')} s,串行合计 {pr.get('serial_sum_s')} s,"
+            f"加速 {pr.get('speedup')}×")
+        if pr.get("errors"):
+            add(f"      ⚠ 并行读出错:{pr['errors']}")
 
     add()
     add("## 6. 结论与预测")
@@ -469,41 +546,65 @@ def render(report: dict[str, object]) -> str:
 
 
 def build_conclusions(report: dict[str, object]) -> list[str]:
-    out: list[str] = []
-    fit = report.get("fit")
-    latency = report["latency"]                   # type: ignore[assignment]
-    mb = report["depth"] * report["channels"] * 2 / 1e6    # type: ignore[operator]
+    """把实测数字拆成"指令开销 / 数据传输",再判断瓶颈在哪。
 
+    第一版这里只看线性拟合的截距 a,结果在 WiFi 上把"每 MB 成本"错算成了
+    "每块开销" —— 因为块越小、每 MB 越贵(100k 块 1.4 s/MB,2M 块 0.6 s/MB),
+    拟合出来的截距根本不是指令往返。所以这里改成用两个**直接测到**的量:
+
+    * ``micro``:1k 点/块 的中位耗时 ≈ 单块指令开销(几乎不含数据);
+    * 最大成功块的吞吐 ≈ 这条链路上能拿到的最好数据速率。
+    """
+    out: list[str] = []
     if report.get("fake"):
         out.append("⚠ fake 模式:下面的数字只验证流程,不能当结论")
+
+    depth = int(report["depth"])          # type: ignore[arg-type]
+    channels = int(report["channels"])    # type: ignore[arg-type]
+    megabytes = depth * channels * 2 / 1e6
+    blocks_now = (-(-depth // 100_000)) * channels
+
     baseline = next(
-        (r for r in report["full_reads"] if r.get("label", "").startswith("现状")),  # type: ignore[union-attr]
-        None,
-    )
+        (r for r in report["full_reads"]                     # type: ignore[union-attr]
+         if str(r.get("label", "")).startswith("现状")), None)
     if baseline and baseline.get("total_s"):
-        out.append(f"现状整条记录({int(report['depth']):,} 点 × {report['channels']} 路,"
-                   f"100k 分块)实测 {baseline['total_s']:.1f} s")
-    if fit:
-        a = fit["overhead_s_per_block"]
-        bw = fit["bandwidth_mb_per_s"]
-        blocks_now = (-(-int(report["depth"]) // 100_000)) * int(report["channels"])  # type: ignore[arg-type]
-        transfer_now = blocks_now * a
-        payload_now = mb / bw
-        out.append(f"按拟合:现状 {blocks_now} 块里,往返/处理约 {transfer_now:.1f} s,"
-                   f"数据本身约 {payload_now:.1f} s → 瓶颈"
-                   f"{'在往返次数(改分块即可)' if transfer_now > payload_now else '在带宽(改链路才有效)'}")
+        out.append(f"现状整条记录({depth:,} 点 × {channels} 路,100k 分块,{blocks_now} 块)"
+                   f"实测 {baseline['total_s']:.1f} s = {baseline['mb_per_s']:.2f} MB/s")
+
+    micro = (report.get("micro") or {}).get("median_s")      # type: ignore[union-attr]
+    if micro:
+        out.append(f"单块指令开销(1k 点/块,实测)≈ {micro * 1000:.0f} ms → "
+                   f"现状 {blocks_now} 块的指令开销约 {blocks_now * micro:.1f} s")
+
+    scan = [r for r in report["chunk_scan"]               # type: ignore[union-attr]
+            if not r.get("error") and r.get("block_median_s")]
+    if scan:
+        best = max(scan, key=lambda r: r["chunk_points"])
+        best_mb_per_s = best["chunk_points"] * 2 / 1e6 / best["block_median_s"]
+        out.append(f"最大成功块 {best['chunk_points']:,} 点 → 每块 {best['block_median_s']:.2f} s"
+                   f" = {best_mb_per_s:.2f} MB/s(这条链路能拿到的最好速率)")
+        slow = min(scan, key=lambda r: r["chunk_points"])
+        slow_mb_per_s = slow["chunk_points"] * 2 / 1e6 / slow["block_median_s"]
+        out.append(f"最小块 {slow['chunk_points']:,} 点 → {slow_mb_per_s:.2f} MB/s "
+                   f"(块小的时候每 MB 明显更贵:{best_mb_per_s / slow_mb_per_s:.1f}× 差距)")
+
+        # 分解:指令开销(实测小块)+ 数据时间(按最好速率)
+        if micro:
+            data_s = megabytes / best_mb_per_s
+            cmd_s = blocks_now * micro
+            out.append(f"分解(现状 100k 分块):指令开销约 {cmd_s:.1f} s,"
+                       f"数据时间约 {data_s:.1f} s → "
+                       + ("指令/往返主导" if cmd_s > data_s else "带宽主导"))
         for chunk in (100_000, 1_000_000, 2_000_000, 5_000_000):
-            seconds = predict_total_seconds(
-                depth=int(report["depth"]), channels=int(report["channels"]),  # type: ignore[arg-type]
-                chunk_points=chunk, overhead_s=a, bandwidth_mb_per_s=bw)
-            out.append(f"  分块 {chunk:>9,} 点 → 预测 {seconds:6.1f} s")
-        for name, assumed_bw in (("百兆满速", 11.0), ("USB2.0 实测常见(40 MB/s)", 40.0),
-                                 ("千兆满速", 110.0)):
-            seconds = predict_total_seconds(
-                depth=int(report["depth"]), channels=int(report["channels"]),  # type: ignore[arg-type]
-                chunk_points=1_000_000, overhead_s=a, bandwidth_mb_per_s=assumed_bw)
-            out.append(f"  链路换成 {name}(BW≈{assumed_bw:.0f} MB/s,块 1M)→ 预测 {seconds:6.1f} s")
-    out.append(f"指令往返延迟 {latency['idn_median_ms']} ms(分块固定开销不可能低于它)")
+            blocks = (-(-depth // chunk)) * channels
+            predicted = blocks * (micro or 0.0) + megabytes / best_mb_per_s
+            out.append(f"  分块 {chunk:>9,} 点({blocks:>3d} 块)→ 按实测速率预测 "
+                       f"{predicted:6.1f} s")
+        out.append("换链路的前提是示波器那头喂得比这更快;LAN 是百兆口,上限 12.5 MB/s,"
+                   "USB-TMC 名义 480 Mbps 但本机实测不通")
+    latency = report["latency"]                            # type: ignore[assignment]
+    out.append(f"指令往返延迟 {latency['idn_median_ms']} ms —— "
+               f"任何分块的固定开销都不可能低于它")
     return out
 
 
@@ -518,13 +619,14 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--depth", type=int, default=25_000_000, help="存储深度")
     p.add_argument("--freq", type=float, default=1_000.0, help="用来推时基的频率 Hz")
     p.add_argument("--channels", type=int, default=2, choices=(1, 2), help="读几路")
-    p.add_argument("--chunks", default="100000,250000,500000,1000000,2000000",
+    p.add_argument("--chunks", default="100000,250000,500000,1000000,2000000,5000000",
                    help="分块扫描的块大小(逗号分隔)")
     p.add_argument("--window", type=int, default=2_000_000,
                    help="分块扫描读多大窗口(点数,单通道)")
     p.add_argument("--quick", action="store_true", help="跳过全量 25M 对照")
     p.add_argument("--no-save", action="store_true", help="跳过 :SAVE: 文件路径测试")
     p.add_argument("--no-smb", action="store_true", help="跳过 SMB 探测")
+    p.add_argument("--no-parallel", action="store_true", help="跳过两路并行读测试")
     p.add_argument("--with-stimulus", action="store_true",
                    help="让发生器输出 0.2 Vpp 正弦(默认不动发生器)")
     p.add_argument("--out", default="data/profile", help="报告目录")
@@ -676,6 +778,26 @@ def main(argv: list[str] | None = None) -> int:
                       f"{'' if entry['points_ok'] else '  ⚠ 点数不符'}")
         report["chunk_scan"] = chunk_scan
         report["fit"] = fit_overhead_and_bandwidth(results)
+
+        x_increment = next((r.x_increment for r in results if r.x_increment), 0.0)
+        if x_increment:
+            fs_preamble = 1.0 / x_increment
+            fs_expected = int(acquired["depth"]) / (10.0 * timebase)
+            fs_reported = float(applied.get("sample_rate_hz") or 0.0)
+            mismatch = (
+                abs(fs_preamble - fs_expected) / fs_expected > 0.05
+                or (fs_reported and abs(fs_reported - fs_preamble) / fs_preamble > 0.05)
+            )
+            report["preamble"] = {
+                "x_increment": round(x_increment, 12),
+                "preamble_sample_rate_hz": round(fs_preamble, 3),
+                "expected_sample_rate_hz": round(fs_expected, 3),
+                "reported_sample_rate_hz": fs_reported,
+                "mismatch": mismatch,
+            }
+            print(f"  采样间隔核对:前导码 {fs_preamble:.3g} Sa/s,公式 {fs_expected:.3g} Sa/s,"
+                  f"回读 {fs_reported:.3g} Sa/s"
+                  + ("  ⚠ 不一致" if mismatch else "  ✓"))
         if report["fit"]:
             fit = report["fit"]
             print(f"  拟合:a = {fit['overhead_s_per_block']:.4f} s/块,"      # type: ignore[index]
@@ -721,7 +843,10 @@ def main(argv: list[str] | None = None) -> int:
             report["save"] = {}
         else:
             report["save"] = save_probe(scope)
-            for key in ("memory_bin", "screen_csv"):
+            if report["save"].get("supported") is False:
+                print(f"  :SAVE: 不可用 —— {report['save'].get('reason')}")
+            for key in (() if report["save"].get("supported") is False
+                        else ("memory_bin", "screen_csv")):
                 entry = report["save"].get(key, {})         # type: ignore[union-attr]
                 if entry.get("error"):
                     print(f"  {key}:❌ {entry['error']}")
@@ -734,12 +859,24 @@ def main(argv: list[str] | None = None) -> int:
             report["smb"] = smb_probe(scope)
             print(f"  SMB:CONState?={report['smb'].get('con_state')}")  # type: ignore[union-attr]
 
-        header("5. 并发连接")
+        header("5. 并发连接与并行读")
         if args.fake:
             report["parallel"] = {"accepted": None, "note": "fake 模式不测"}
+            report["parallel_read"] = {}
         else:
             report["parallel"] = parallel_connection_probe(scope_host, scope_port, transport)
-        print(f"  {report['parallel']}")
+            print(f"  第二条连接:{report['parallel']}")
+            if report["parallel"].get("accepted") and not args.no_parallel:
+                okchunks = [r for r in results if not r.error]
+                chunk = max((r.chunk_points for r in okchunks), default=1_000_000)
+                report["parallel_read"] = parallel_read_test(
+                    scope_host, scope_port, chunk, window_stop)
+                pr = report["parallel_read"]
+                print(f"  两路并行读(块 {pr['chunk_points']:,},{pr['window_points']:,} 点):"
+                      f"墙钟 {pr['wall_s']} s vs 串行合计 {pr['serial_sum_s']} s"
+                      f" → 加速 {pr['speedup']}×")
+            else:
+                report["parallel_read"] = {}
 
         report["latency"] = latency
         report["fake"] = bool(args.fake)
