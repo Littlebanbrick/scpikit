@@ -28,6 +28,9 @@ from .instruments.scope.mho954 import MEMORY_DEPTHS, RigolMHO, snap_memory_depth
 from .store import TrialRecord, WaveformStore, new_trial
 
 # 垂直档位与时基都按 1-2-5 步进,必须从这些表里挑,否则仪器会改成最近值
+# 双通道采样率上限(MHO954 标称:单通道 4 GSa/s、半通道 2 GSa/s、四通道 1 GSa/s)
+FS_MAX_TWO_CHANNELS = 2.0e9
+
 V_SCALE_LADDER = (1e-3, 2e-3, 5e-3, 1e-2, 2e-2, 5e-2, 1e-1, 2e-1, 5e-1, 1.0, 2.0, 5.0, 10.0)
 TIME_LADDER = (1e-6, 2e-6, 5e-6, 1e-5, 2e-5, 5e-5, 1e-4, 2e-4, 5e-4,
                1e-3, 2e-3, 5e-3, 1e-2, 2e-2, 5e-2, 1e-1)
@@ -128,6 +131,23 @@ class TrialConfig:
         return data
 
 
+def timebase_for(freq_hz: float, memory_depth: int, requested: float | None = None) -> float:
+    """时基要同时满足两件事:窗口装得下若干周期,采样率不超双通道上限。
+
+    ``采样率 = 存储深度 / (10 格 × 时基)``。25 Mpts 配 1 kHz 时按"10 个周期"
+    取 1 ms/div,采样率会算成 **2.5 GSa/s** —— 双通道只能到 2 GSa/s,
+    仪器无法两者都满足,只能悄悄舍一个(这正是"设了却没生效"的经典来源)。
+    所以取"窗口时基"与"采样率时基"的较大者,再吸附到合法档位。
+
+    显式指定 ``requested`` 时只做吸附,不做这条计算 —— 那时由调用方负责。
+    """
+    if requested is not None:
+        return _snap(float(requested), TIME_LADDER)
+    window_tb = 1.0 / freq_hz
+    fs_tb = memory_depth / (10.0 * FS_MAX_TWO_CHANNELS)
+    return _snap(max(window_tb, fs_tb), TIME_LADDER)
+
+
 def validate(config: TrialConfig) -> dict[str, Any]:
     """校验配置。不合法就明确拒绝,并告诉调用方合法范围。
 
@@ -159,6 +179,22 @@ def validate(config: TrialConfig) -> dict[str, Any]:
         raise ConfigRejected("acquisition.vertical_scale 必须为正")
     if a.timebase is not None and a.timebase <= 0:
         raise ConfigRejected("acquisition.timebase 必须为正")
+    # 采样率上限是硬约束:深度、时基、采样率三者只有两个自由度。
+    # 显式给了时基就要当场检查,否则仪器会悄悄把存储深度改小,
+    # 而我们拿到的数据点数与配置不一致,还找不到原因。
+    depth_eff = snap_memory_depth(int(a.memory_depth))
+    timebase_eff = timebase_for(s.freq_hz, depth_eff, a.timebase)
+    fs = depth_eff / (10.0 * timebase_eff)
+    if fs > FS_MAX_TWO_CHANNELS * 1.001:
+        need = depth_eff / (10.0 * FS_MAX_TWO_CHANNELS)
+        raise ConfigRejected(
+            f"存储深度 {depth_eff:,} 与 {a.timebase:g} s/div 不能同时成立:"
+            f"采样率会到 {fs / 1e9:.3g} GSa/s,双通道上限 "
+            f"{FS_MAX_TWO_CHANNELS / 1e9:g} GSa/s。"
+            f"把时基调到 ≥ {need:g} s/div,或把存储深度降到 "
+            f"{int(FS_MAX_TWO_CHANNELS * 10.0 * timebase_eff):,} 点以下"
+        )
+
     if config.bias is not None:
         b = config.bias
         if b.channel not in PSU_CHANNELS:
@@ -311,8 +347,10 @@ class Bench:
             scale = config.acquisition.vertical_scale or _snap(
                 config.stimulus.amplitude_vpp / 2.0 / 2.5, V_SCALE_LADDER
             )
-            timebase = config.acquisition.timebase or _snap(
-                1.0 / config.stimulus.freq_hz, TIME_LADDER
+            timebase = timebase_for(
+                config.stimulus.freq_hz,
+                snap_memory_depth(int(config.acquisition.memory_depth)),
+                config.acquisition.timebase,
             )
             self.scope.configure_for_measurement(
                 channels=(vin_ch, vout_ch),
@@ -399,8 +437,10 @@ class Bench:
             scale = config.acquisition.vertical_scale or _snap(
                 config.stimulus.amplitude_vpp / 2.0 / 2.5, V_SCALE_LADDER
             )
-            timebase = config.acquisition.timebase or _snap(
-                1.0 / config.stimulus.freq_hz, TIME_LADDER
+            timebase = timebase_for(
+                config.stimulus.freq_hz,
+                snap_memory_depth(int(config.acquisition.memory_depth)),
+                config.acquisition.timebase,
             )
 
             depth = snap_memory_depth(int(config.acquisition.memory_depth))

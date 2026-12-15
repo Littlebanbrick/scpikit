@@ -20,6 +20,7 @@ from scpikit.bench import (  # noqa: E402
     Budget,
     Stimulus,
     TrialConfig,
+    timebase_for,
     validate,
 )
 from scpikit.errors import BudgetExhausted, ConfigRejected  # noqa: E402
@@ -97,6 +98,26 @@ class TestValidation(unittest.TestCase):
         with self.assertRaises(ConfigRejected):
             validate(simple_config(stimulus=Stimulus(freq_hz=high * 1.1, amplitude_vpp=1)))
 
+    def test_rejects_depth_and_timebase_that_break_sample_rate(self) -> None:
+        """深度、时基、采样率三者只有两个自由度:超上限的组合要当场拒。
+
+        25 Mpts 配 1 kHz 的默认时基(1 ms/div)会算出 2.5 GSa/s,
+        超过双通道 2 GSa/s —— 仪器只能悄悄舍一个,配置与数据就对不上了。
+        """
+        with self.assertRaises(ConfigRejected) as ctx:
+            validate(simple_config(acquisition=Acquisition(
+                memory_depth=25_000_000, timebase=1e-3)))
+        message = str(ctx.exception)
+        self.assertIn("2.5 GSa/s", message)
+        self.assertIn("时基", message)     # 要给出可执行的修法,不只是拒绝
+
+    def test_timebase_auto_respects_sample_rate_limit(self) -> None:
+        """不指定时基时,自动选择要同时满足"装得下周期"和"不超采样率"。"""
+        self.assertEqual(timebase_for(1_000.0, 25_000_000), 2e-3)   # 1.25 ms 向上吸附
+        self.assertEqual(timebase_for(1_000.0, 100_000), 1e-3)      # 窗口约束为主
+        self.assertEqual(timebase_for(1_000.0, 10_000), 1e-3)
+        # 显式指定时只做吸附,不做这条计算
+        self.assertEqual(timebase_for(1_000.0, 25_000_000, 1e-3), 1e-3)
 
 
 class TestRunTrial(unittest.TestCase):
