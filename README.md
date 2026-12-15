@@ -22,15 +22,35 @@ Nothing outside the Python standard library is required. Python 3.10+.
 # Full pipeline, no hardware needed
 python3 scripts/scope_probe.py --fake --capture
 
-# Real instrument
-python3 scripts/scope_probe.py --lan 192.168.1.50 --capture --freq 1000
+# Find the bench first: addresses are DHCP leases, they change
+python3 scripts/find_bench.py
 
-# Find an instrument without knowing its IP
-python3 scripts/scope_probe.py --scan 192.168.1.
+# Then run against whatever it found
+python3 scripts/bench_demo.py --mirror
+
+# Or name an instrument explicitly
+python3 scripts/scope_probe.py --lan 192.168.1.2 --capture --freq 1000
 
 # Tests
 python3 -m unittest discover -s tests -v
 ```
+
+**Never hard-code an instrument address.** The bench router hands out DHCP leases,
+so an instrument's IP changes when it is power-cycled, when a lease expires, or when
+the router is swapped — and both RIGOL units answer on port 5555, so an address does
+not even tell you which instrument you are talking to. `scpikit.discover` scans the
+subnet, asks each responder for `*IDN?`, and classifies it by **model**:
+
+```python
+from scpikit.discover import resolve_bench
+addresses, found = resolve_bench({"scope": "auto", "generator": "auto", "psu": "auto"})
+addresses["scope"]        # ('192.168.1.2', 5555)
+```
+
+Every experiment script (`bench_demo.py`, `deep_capture.py`, `trial_demo.py`) defaults
+to `--scope auto --gen auto`; a missing instrument raises with a message saying what
+was scanned and how to override it, and `scripts/find_bench.py` reports before a
+session starts (exit code 0 = all three found, 1 = one missing, 2 = none).
 
 `--capture` prints one line per acquisition, which is all a human needs to see
 that data is flowing:
@@ -45,17 +65,19 @@ that data is flowing:
 ```
 src/scpikit/
   errors.py            exception types, one readable reason each
+  discover.py          find the instruments: subnet scan + *IDN? classification
   waveform.py          model-agnostic Waveform / Preamble structures
   features.py          tone projection, gain, phase, THD, clipping, -3 dB point
+  bench.py             trial orchestration: config whitelist, budget, atomic trial
   store.py             CSV.gz + manifest.jsonl data store and replay reader
   transport/           one SCPI session: base / tcp (LAN raw socket)
   instruments/         one subdirectory per device class, one file per model
     base.py            Identity and the Instrument contract
     scope/             MHO954 driver, simulated instrument, CLI probe, SCPI notes
     generator/         SDG3162X driver and simulated instrument
-                       (psu/ to follow for the DP2031)
-scripts/scope_probe.py runnable without installing
-tests/                 58 tests, all against simulated instruments
+    psu/               DP2031 driver and simulated instrument
+scripts/               runnable without installing (probes, verification, demos)
+tests/                 157 tests, all against simulated instruments
 ```
 
 Adding another oscilloscope model means adding one adapter file under
@@ -65,6 +87,10 @@ Adding another oscilloscope model means adding one adapter file under
 
 Written in Chinese; updated in place, each ending with a changelog.
 
+- [TOAGENT](docs/TOAGENT.md) — written for the **agent** that runs experiments: the bench API
+  and its units, record/feature fields, the validity rules and what to do when they fail, the
+  raw-SCPI escape hatch with its four rules, and the probe protocol for subsystems the
+  automatic interface does not cover (FFT/math, filters, measurements).
 - [仪器参数](docs/仪器参数.md) — instrument capabilities, sample-rate and memory-depth
   relations, voltage coding, preamble semantics, and the parameters this project uses.
 - [排错](docs/排错.md) — failure modes, symptom first: stale waveforms, autoscale,
@@ -103,16 +129,79 @@ Notes on the contract:
 - **`hardware` is recorded, not executed.** Circuit-side settings are applied through an
   interface owned by the hardware/embedded workstream; this layer records what was claimed
   so configuration and measurement stay traceable.
+- **Validity is decided per channel, in code.** A trial is marked `valid=False` with a reason
+  when the excitation or the output has no signal (< 1 mV), when either channel occupies less
+  than 1% of the vertical range, on range-boundary clipping or a flat top, or when the record
+  covers fewer than two periods. Passing these checks is necessary, not sufficient: they
+  exclude known silent failures, they do not prove the number right.
 - **Outputs are switched off in `finally`**, whatever happens.
 - `Budget(max_trials=..., max_wallclock_s=...)` implements the "same machine time"
   fairness rule.
 
+Two entry points:
+
+| Call | Does |
+|---|---|
+| `bench.run_trial(config)` | validate → apply → acquire → analyse → record(原子) |
+| `bench.apply_config(config)` | **only applies, no measurement** — for debugging or pairing with the hardware workstream |
+| `bench.config_space()` | what may be changed, with ranges |
+
+`apply_config(config, enable_output=False)` leaves all outputs off — use it when the wiring
+is not yet known.
+
 Run one (or N) trial from the shell:
 
 ```bash
-python3 scripts/trial_demo.py --scope 192.168.1.2 --gen 192.168.1.123 \
-    --psu 192.168.1.171 --bias-voltage 3.3 --repeat 5
+python3 scripts/trial_demo.py --mirror --bias-voltage 3.3 --repeat 5   # --scope/--gen default to auto
 ```
+
+## Demo
+
+`scripts/bench_demo.py` runs the whole story in six fixed beats, short enough to
+present: connect the three instruments, show the configuration space, sweep four
+operating points, print one full trial record, show an illegal configuration being
+rejected, and leave every output off.
+
+```bash
+python3 scripts/bench_demo.py --fake --mirror   # rehearse with simulated instruments
+python3 scripts/bench_demo.py --mirror          # real bench, loopback wiring
+```
+
+`--mirror` says two BNC cables are fitted, so the same stimulus reaches both scope
+channels and the measured gain should be ~1.000. With one cable, leave the flag off:
+the trials then come back `INVALID` with a reason instead of a plausible number, and
+the demo says so out loud — that beat is deliberate, it is the cheapest way to show
+what the validity checks are for.
+
+## Data on disk
+
+Every trial keeps its waveform at **full resolution** — no decimation, no downsampling:
+
+```
+<root>/manifest.jsonl                    one JSON line per trial (the index)
+<root>/<exp_id>/<trial_id>.csv.gz        time_s, ch1_v, ch2_v …  (gzip'd CSV)
+<root>/<exp_id>/<trial_id>.meta.json     config, instrument snapshots, features, validity
+```
+
+The CSV header carries `sample_rate_hz`, `points`, `channels`, `valid` and the full
+`config_json`, so a file is self-describing when read outside this library. Cost measured
+on this machine: 1 Mpts × 2 channels ≈ 9 MB gzipped, 7 s to write. At 25 Mpts that
+extrapolates to ~300 MB and ~3 minutes per trial — see
+[已知限制](docs/已知限制.md) before running deep records in a loop.
+
+Statistics over a stored trial are computed by streaming, so memory stays flat no matter
+how many points the file holds (the in-memory readers do not: `read_csv()` builds Python
+lists):
+
+```bash
+python3 scripts/waveform_stats.py data/demo              # mean / std / peak-to-peak per channel
+python3 scripts/waveform_stats.py data/demo --json       # machine readable
+```
+
+The same numbers are available as a function: `scpikit.store.channel_stats(path)` returns
+`ChannelStats` records (mean, std, min, max, peak-to-peak, RMS, AC RMS). This is kept out
+of `meta.json` on purpose — that schema is the contract with the agent and evaluation
+modules and this release does not change it.
 
 ## AI-generated content
 
