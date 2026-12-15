@@ -27,7 +27,7 @@ from scpikit.features import (
 from scpikit.instruments.base import Identity
 from scpikit.instruments.scope.mho954 import MEMORY_DEPTHS, RigolMHO, snap_memory_depth
 from scpikit.waveform import Preamble, Waveform  # noqa: E402
-from scpikit.store import WaveformStore, new_trial  # noqa: E402
+from scpikit.store import WaveformStore, channel_stats, new_trial  # noqa: E402
 from scpikit.instruments.scope.fake import FakeRigolTransport
 from scpikit.transport import BaseTransport  # noqa: E402
 
@@ -422,6 +422,44 @@ class TestStore(unittest.TestCase):
                 store.append_manifest(new_trial("exp03", i))
             self.assertEqual([r["index"] for r in store.iter_manifest()], [0, 1, 2])
 
+    def test_channel_stats_from_stored_csv(self) -> None:
+        """从落盘的 CSV 流式算均值/方差,结果要和解析式对得上。"""
+        with tempfile.TemporaryDirectory() as tmp:
+            store = WaveformStore(tmp)
+            fs, freq, n = 1e5, 1_000.0, 10_000
+            w1 = make_wave(sine(0.1, freq, fs, n), fs)
+            w2 = make_wave([3.0 + v for v in sine(0.2, freq, fs, n)], fs)
+            w1.channel, w2.channel = 1, 2
+            record = new_trial("exp04", 1)
+            paths = store.save_trial(record, {1: w1, 2: w2})
+
+            stats = channel_stats(pathlib.Path(tmp) / paths["waveform"])
+            self.assertEqual(stats["ch1_v"].points, n)
+            self.assertAlmostEqual(stats["ch1_v"].mean, 0.0, delta=1e-6)
+            self.assertAlmostEqual(stats["ch1_v"].ac_rms, 0.1 / math.sqrt(2), delta=1e-4)
+            self.assertAlmostEqual(stats["ch1_v"].peak_to_peak, 0.2, delta=2e-3)
+            # 带 3 V 直流的通道:均值就是直流,标准差不受直流影响
+            self.assertAlmostEqual(stats["ch2_v"].mean, 3.0, delta=1e-6)
+            self.assertAlmostEqual(stats["ch2_v"].std, 0.2 / math.sqrt(2), delta=1e-4)
+            self.assertAlmostEqual(stats["ch2_v"].minimum, 2.8, delta=2e-3)
+
+    def test_channel_stats_streams_large_file(self) -> None:
+        """流式统计不该把整表读进内存 —— 大文件也能跑完且点数正确。"""
+        with tempfile.TemporaryDirectory() as tmp:
+            store = WaveformStore(tmp)
+            n = 200_000
+            w1 = make_wave([0.0] * n, 1e6)
+            w1.channel = 1
+            record = new_trial("exp05", 1)
+            paths = store.save_trial(record, {1: w1})
+            stats = channel_stats(pathlib.Path(tmp) / paths["waveform"])
+            self.assertEqual(stats["ch1_v"].points, n)
+
+
+
+
+
+# ---------------------------------------------------------------- 链式指令
 class TestChainedCommands(unittest.TestCase):
     """链式指令的实测依据(MHO954):设置会被逐条执行、查询回一行分号分隔。
 

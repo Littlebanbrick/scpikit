@@ -207,6 +207,92 @@ class WaveformStore:
         return data
 
 
+# --------------------------------------------------------------------- 统计
+@dataclass
+class ChannelStats:
+    """一条通道的统计量:均值、方差、峰峰值。
+
+    ``ac_rms`` 是去掉直流分量之后的 RMS —— 对"信号幅度"这类问题,
+    它是一个比峰峰值抗噪的读数。
+    """
+
+    channel: str
+    points: int
+    mean: float
+    std: float
+    minimum: float
+    maximum: float
+    peak_to_peak: float
+    rms: float
+    ac_rms: float
+
+    def as_dict(self) -> dict[str, object]:
+        return asdict(self)
+
+
+def channel_stats(path: str | Path) -> dict[str, ChannelStats]:
+    """**流式**统计一个 CSV 文件里每条通道的均值/方差/峰峰值。
+
+    为什么不用 ``read_csv()``:那个函数把整张表读进 Python 列表,
+    2500 万点 × 3 列在内存里是几个 GB。这里逐行读、边读边算
+    (Welford 递推),内存与点数无关,几千万点的文件也能过。
+
+    统计量写进 ``meta.json`` 之外的地方,是为了不改那份 schema ——
+    它已经是和智能体、评测两个模块约定的契约。
+    """
+    opener = gzip.open if str(path).endswith(".gz") else open
+    columns: list[str] = []
+    # Welford: count / mean / M2,每个通道一份
+    state: dict[str, list[float]] = {}
+    minima: dict[str, float] = {}
+    maxima: dict[str, float] = {}
+    sum_squares: dict[str, float] = {}
+
+    with opener(path, "rt", encoding="utf-8") as handle:  # type: ignore[operator]
+        for line in handle:
+            if line.startswith("#") or not line.strip():
+                continue
+            parts = line.rstrip("\n").split(",")
+            if not columns:
+                columns = [c.strip() for c in parts]
+                state = {c: [0.0, 0.0, 0.0] for c in columns}
+                minima = {c: float("inf") for c in columns}
+                maxima = {c: float("-inf") for c in columns}
+                sum_squares = {c: 0.0 for c in columns}
+                continue
+            for name, raw in zip(columns, parts):
+                value = float(raw)
+                state[name][0] += 1
+                delta = value - state[name][1]
+                state[name][1] += delta / state[name][0]
+                state[name][2] += delta * (value - state[name][1])
+                sum_squares[name] += value * value
+                if value < minima[name]:
+                    minima[name] = value
+                if value > maxima[name]:
+                    maxima[name] = value
+
+    out: dict[str, ChannelStats] = {}
+    for name in columns:
+        count, mean, m2 = state[name]
+        if count <= 0:
+            continue
+        std = (m2 / count) ** 0.5
+        rms = (sum_squares[name] / count) ** 0.5
+        out[name] = ChannelStats(
+            channel=name,
+            points=int(count),
+            mean=mean,
+            std=std,
+            minimum=minima[name],
+            maximum=maxima[name],
+            peak_to_peak=maxima[name] - minima[name],
+            rms=rms,
+            ac_rms=(max(rms * rms - mean * mean, 0.0)) ** 0.5,
+        )
+    return out
+
+
 # --------------------------------------------------------------------- 便捷函数
 def new_trial(exp_id: str, index: int, config: dict[str, object] | None = None) -> TrialRecord:
     """开一个新的 trial 记录,自动生成 trial_id 与开始时间。"""
