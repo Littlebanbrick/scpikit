@@ -156,12 +156,38 @@ class Measurement:
         return asdict(self)
 
 
+def _check_range_fraction(
+    wave: Waveform,
+    amplitude: float,
+    label: str,
+    min_fraction: float,
+    reasons: list[str],
+) -> None:
+    """幅度占量程的比例太小 → 这一档量程太粗,测出来的幅度大半是量化步长。
+
+    只比绝对幅度不够:量程设为 ±20 V 时,5 mV 的信号"量得出来",
+    但 12 bit 下它只占 0.5 个码,增益的误差可以到百分之几十。
+    这里比较"占量程的比例",因此不必在方法层写死仪器位数
+    —— 12 bit 还是 16 bit 由驱动负责。
+    """
+    span = wave.v_ceiling - wave.v_floor
+    if span <= 0:
+        return
+    if amplitude < min_fraction * span:
+        reasons.append(
+            f"{label}幅度只占量程的 {100.0 * amplitude / span:.2f}%"
+            f"(< {100.0 * min_fraction:g}%),这一档太粗,增益不可信"
+        )
+
+
 def measure_gain(
     vin: Waveform,
     vout: Waveform,
     freq_hz: float,
     *,
     min_input_amplitude: float = 2e-3,
+    min_output_amplitude: float = 1e-3,
+    min_output_fraction: float = 0.01,
     min_periods: float = 2.0,
     clip_tolerance: float = 1e-3,
     max_flat_top: float = 0.02,
@@ -190,6 +216,19 @@ def measure_gain(
     reasons: list[str] = []
     if a_in < min_input_amplitude:
         reasons.append(f"激励过弱({a_in:.4g} V < {min_input_amplitude:g} V),增益不可信")
+    else:
+        _check_range_fraction(vin, a_in, "输入", min_output_fraction, reasons)
+    # 输出这一路也必须自己有信号。只看输入会出这种事:输出通道没接(或没信号),
+    # 输出幅度就是噪声投影出来的残值,增益算出来是 0(-400 dB 级别),
+    # 而 THD 是三位数百分比 —— 这样的记录若标成 valid,智能体会把它学成
+    # "增益约为 0"的一条真实规律。噪声底实测 44~70 µV,1 mV 留了十几倍余量。
+    if a_out < min_output_amplitude:
+        reasons.append(
+            f"输出几乎没有信号({a_out:.4g} V < {min_output_amplitude:g} V),"
+            "增益等于噪声之比,不可信"
+        )
+    else:
+        _check_range_fraction(vout, a_out, "输出", min_output_fraction, reasons)
     periods = freq_hz * (vin.points / fs) if fs else 0.0
     if periods < min_periods:
         reasons.append(f"记录只覆盖 {periods:.2f} 个周期(< {min_periods:g}),幅值估计不稳")

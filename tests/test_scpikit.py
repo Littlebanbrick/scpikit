@@ -305,6 +305,33 @@ class TestFeatures(unittest.TestCase):
         self.assertFalse(m.valid)
         self.assertIn("激励过弱", m.invalid_reason)
 
+    def test_measure_gain_flags_dead_output(self) -> None:
+        """输出这一路没信号时必须判无效 —— 只看输入会得到"增益≈0"的自洽错解。"""
+        fs, freq, n = 1e5, 1_000.0, 1_000
+        vin = make_wave(sine(0.1, freq, fs, n), fs)
+        vout = make_wave([5e-5] * n, fs)      # 输出通道没接,只剩噪声残值
+        m = measure_gain(vin, vout, freq)
+        self.assertFalse(m.valid)
+        self.assertIn("输出几乎没有信号", m.invalid_reason)
+
+    def test_measure_gain_flags_output_below_range_fraction(self) -> None:
+        """幅度量不出来是一回事,量出来但只占量程千分之几是另一回事。"""
+        fs, freq, n = 1e5, 1_000.0, 1_000
+        vin = make_wave(sine(0.1, freq, fs, n), fs)
+        # 同一路信号,但量程被设成 ±20 V(5 V/div):5 mV 只占量程的 0.01%
+        pre = Preamble(
+            format="WORD", type="NORM", points=n, count=1,
+            x_increment=1.0 / fs, x_origin=0.0, x_reference=0.0,
+            y_increment=40.0 / 65536.0, y_origin=-20.0, y_reference=32768.0,
+        )
+        vout = Waveform(
+            channel=2, time=[i / fs for i in range(n)],
+            volts=sine(5e-3, freq, fs, n), preamble=pre,
+        )
+        m = measure_gain(vin, vout, freq)
+        self.assertFalse(m.valid)
+        self.assertIn("量程", m.invalid_reason)
+
     def test_measure_gain_flags_clipping(self) -> None:
         fs, freq, n = 1e5, 1_000.0, 1_000
         vin = make_wave(sine(0.1, freq, fs, n), fs)
@@ -395,8 +422,6 @@ class TestStore(unittest.TestCase):
                 store.append_manifest(new_trial("exp03", i))
             self.assertEqual([r["index"] for r in store.iter_manifest()], [0, 1, 2])
 
-
-# ---------------------------------------------------------------- 链式指令
 class TestChainedCommands(unittest.TestCase):
     """链式指令的实测依据(MHO954):设置会被逐条执行、查询回一行分号分隔。
 
