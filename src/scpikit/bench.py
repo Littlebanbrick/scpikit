@@ -159,7 +159,6 @@ def validate(config: TrialConfig) -> dict[str, Any]:
         raise ConfigRejected("acquisition.vertical_scale 必须为正")
     if a.timebase is not None and a.timebase <= 0:
         raise ConfigRejected("acquisition.timebase 必须为正")
-
     if config.bias is not None:
         b = config.bias
         if b.channel not in PSU_CHANNELS:
@@ -286,6 +285,55 @@ class Bench:
         if self.psu is not None:
             snap["psu"] = self.psu.snapshot(channels=psu_channels)
         return snap
+
+    # ------------------------------------------------------------- 只改参数
+    def apply_config(self, config: TrialConfig, *, enable_output: bool = True) -> dict[str, Any]:
+        """**只把参数设下去,不测量**。返回实际生效的仪器状态快照。
+
+        与 :meth:`run_trial` 的区别:那个是"设完就测",这个是"只设不测"。
+        用途是调试、或和硬件同学联调时先把台架摆到某个状态。
+
+        同样会校验配置(不合法直接拒)、逐项回读校验。``enable_output=False``
+        时只设不改输出状态 —— 在不清楚接线的情况下应该用它。
+        """
+        validate(config)
+        before = self.snapshot(
+            scope_channels=tuple(config.acquisition.channels),
+            generator_channels=(config.stimulus.channel,)
+            + ((config.stimulus.mirror_channel,) if config.stimulus.mirror_channel else ()),
+            psu_channels=(config.bias.channel,) if config.bias else (),
+        )
+        try:
+            if config.bias is not None and self.psu is not None:
+                self._apply_bias(config.bias)
+            self._apply_stimulus(config.stimulus)
+            vin_ch, vout_ch = config.acquisition.channels
+            scale = config.acquisition.vertical_scale or _snap(
+                config.stimulus.amplitude_vpp / 2.0 / 2.5, V_SCALE_LADDER
+            )
+            timebase = config.acquisition.timebase or _snap(
+                1.0 / config.stimulus.freq_hz, TIME_LADDER
+            )
+            self.scope.configure_for_measurement(
+                channels=(vin_ch, vout_ch),
+                vertical_scale=scale,
+                timebase_scale=timebase,
+                memory_depth=snap_memory_depth(int(config.acquisition.memory_depth)),
+            )
+            applied = self.snapshot(
+                scope_channels=tuple(config.acquisition.channels),
+                generator_channels=(config.stimulus.channel,)
+                + ((config.stimulus.mirror_channel,) if config.stimulus.mirror_channel else ()),
+                psu_channels=(config.bias.channel,) if config.bias else (),
+            )
+        finally:
+            if not enable_output:
+                try:
+                    self.generator.safe_off()
+                finally:
+                    if self.psu is not None:
+                        self.psu.safe_off()
+        return {"before": before, "applied": applied, "config": config.as_dict()}
 
     # ------------------------------------------------------------- 单次试验
     def run_trial(self, config: TrialConfig, *, trial_id: str | None = None) -> TrialRecord:

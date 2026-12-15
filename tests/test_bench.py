@@ -98,6 +98,7 @@ class TestValidation(unittest.TestCase):
             validate(simple_config(stimulus=Stimulus(freq_hz=high * 1.1, amplitude_vpp=1)))
 
 
+
 class TestRunTrial(unittest.TestCase):
     def test_records_config_verbatim(self) -> None:
         """硬件参数本层不执行,但必须原样记录 —— 配置与测量要能对上账。"""
@@ -283,7 +284,42 @@ class TestReuseScopeConfiguration(unittest.TestCase):
             self.assertEqual(again.features["timings"]["scope_reconfigured"], 1.0)
 
 
+class TestApplyConfig(unittest.TestCase):
+    """只改参数不测量的入口 —— 调试或与硬件联调时用。"""
+
+    def test_applies_without_measuring(self) -> None:
+        bench, scope_fake, gen_fake, psu_fake = make_bench()
+        before_commands = len(scope_fake.commands)
+        result = bench.apply_config(
+            simple_config(bias=Bias(channel=1, voltage=3.3, current=0.1))
+        )
+        # 设下去了
+        # 假发生器内部用的键名是 amp(不是快照里的 amplitude_vpp)
+        self.assertAlmostEqual(float(gen_fake.channels[1]["amp"]), 0.2, places=6)
+        self.assertTrue(psu_fake.channels[1]["on"])
+        # 没测量:没有读波形的动作
+        reads = [c for c in scope_fake.commands[before_commands:] if ":WAVeform:DATA?" in c]
+        self.assertEqual(reads, [], "apply_config 不应读取波形")
+        self.assertIn("applied", result)
+        self.assertNotIn("features", result)
+
+    def test_validation_still_applies(self) -> None:
+        bench, *_ = make_bench()
+        with self.assertRaises(ConfigRejected):
+            bench.apply_config(simple_config(stimulus=Stimulus(freq_hz=1e9, amplitude_vpp=1)))
+
+    def test_outputs_off_when_disabled(self) -> None:
+        bench, _, gen_fake, psu_fake = make_bench()
+        bench.apply_config(
+            simple_config(bias=Bias(channel=1, voltage=1.0, current=0.1)),
+            enable_output=False,
+        )
+        self.assertFalse(gen_fake.channels[1]["on"])
+        self.assertFalse(psu_fake.channels[1]["on"])
+
+
 if __name__ == "__main__":
+
 
 
     unittest.main(verbosity=2)
