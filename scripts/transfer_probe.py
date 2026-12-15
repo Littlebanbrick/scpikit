@@ -40,6 +40,7 @@ from __future__ import annotations
 import argparse
 import json
 import pathlib
+import socket
 import statistics
 import sys
 import time
@@ -120,6 +121,24 @@ class ReadResult:
 
 
 # ------------------------------------------------------------------ 基础测量
+def local_address_for(host: str, port: int) -> str:
+    """本机走到这台仪器会从哪个地址出去 —— 用来给这份报告打链路标签。
+
+    笔记本是 WiFi(10.192.x)、学长那台是有线(192.168.1.x):两边各跑一次,
+    同一套仪器、同一套分块、不同的最后一跳,才是"哪种物理连接更好"的对照。
+    """
+    try:
+        probe = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        try:
+            probe.settimeout(1.0)
+            probe.connect((host, port))          # UDP 不发包,只取路由选择
+            return probe.getsockname()[0]
+        finally:
+            probe.close()
+    except OSError:
+        return ""
+
+
 def header(title: str) -> None:
     print()
     print("=" * 72)
@@ -362,6 +381,8 @@ def render(report: dict[str, object]) -> str:
 
     add("# 传输 profiling 报告")
     add(f"时间 {report['started_at']}   工具 scripts/transfer_probe.py")
+    add(f"链路 [{report.get('link_label')}]  本机 {report.get('local_ip') or '(fake)'}"
+        f" → 示波器 {report.get('scope_address')}")
     add(f"深度 {report['depth']:,} 点  时基 {report['timebase_s_per_div']} s/div  "
         f"预计采样率 {report['sample_rate_hz']:.3g} Sa/s")
 
@@ -507,6 +528,8 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--with-stimulus", action="store_true",
                    help="让发生器输出 0.2 Vpp 正弦(默认不动发生器)")
     p.add_argument("--out", default="data/profile", help="报告目录")
+    p.add_argument("--label", default="",
+                   help="给这次测量起个名字(默认用本机出口地址),比如 wifi / wired")
     p.add_argument("--fake", action="store_true",
                    help="用假示波器彩排(深度压到 20 万点,只验证流程)")
     args = p.parse_args(argv)
@@ -558,8 +581,11 @@ def main(argv: list[str] | None = None) -> int:
             "role": "scope", "address": f"{scope_host}:{scope_port}",
             "model": ident.model, "serial": ident.serial, "firmware": ident.firmware,
         }]
+        local_ip = "" if args.fake else local_address_for(scope_host, scope_port)
+        link_label = args.label or local_ip or ("fake" if args.fake else "unknown")
         print(f"示波器 {ident.model} 序列号 {ident.serial} 固件 {ident.firmware} "
               f"@ {scope_host}:{scope_port}")
+        print(f"本机出口地址 {local_ip or '(fake)'} → 链路标签 [{link_label}]")
         stale = scope.drain_errors()
         if stale:
             print(f"清掉 {len(stale)} 条历史错误")
@@ -717,6 +743,9 @@ def main(argv: list[str] | None = None) -> int:
 
         report["latency"] = latency
         report["fake"] = bool(args.fake)
+        report["local_ip"] = local_ip
+        report["link_label"] = link_label
+        report["scope_address"] = f"{scope_host}:{scope_port}"
         report["instruments"] = instrument_rows
         report["started_at"] = started_at
         report["conclusions"] = build_conclusions(report)
