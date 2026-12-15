@@ -29,6 +29,7 @@ from scpikit.bench import (  # noqa: E402
     Stimulus,
     TrialConfig,
 )
+from scpikit.discover import resolve_bench  # noqa: E402
 from scpikit.errors import AfeLabError, BudgetExhausted, ConfigRejected  # noqa: E402
 from scpikit.instruments.generator.sdg3162x import Sdg3162X  # noqa: E402
 from scpikit.instruments.psu.dp2031 import Dp2031  # noqa: E402
@@ -60,12 +61,13 @@ def main(argv: list[str] | None = None) -> int:
         description="跑一次完整 trial(样板动作)",
         formatter_class=argparse.ArgumentDefaultsHelpFormatter,
     )
-    p.add_argument("--scope", required=True, metavar="HOST")
-    p.add_argument("--scope-port", type=int, default=5555)
-    p.add_argument("--gen", required=True, metavar="HOST")
-    p.add_argument("--gen-port", type=int, default=5025)
-    p.add_argument("--psu", metavar="HOST", help="不给则不加偏置")
-    p.add_argument("--psu-port", type=int, default=5555)
+    # 地址默认 "auto":上架先扫网段按 *IDN? 认设备。DHCP 会把 IP 换掉,
+    # 写死地址迟早指到空处;端口也一样,是被探测的对象,不是假设。
+    p.add_argument("--scope", default="auto", metavar="auto|HOST[:PORT]")
+    p.add_argument("--gen", default="auto", metavar="auto|HOST[:PORT]")
+    p.add_argument("--psu", default="", metavar="auto|HOST[:PORT]",
+                   help="空则不加偏置")
+    p.add_argument("--subnet", default="192.168.1.", help='"auto" 时扫的网段前缀')
     p.add_argument("--freq", type=float, default=1_000.0, help="激励频率 Hz")
     p.add_argument("--vpp", type=float, default=0.2, help="激励峰峰值 V")
     p.add_argument("--mirror", action="store_true",
@@ -94,13 +96,24 @@ def main(argv: list[str] | None = None) -> int:
         except ValueError:
             hardware[key.strip()] = value.strip()
 
-    transports = [TcpTransport(args.scope, port=args.scope_port),
-                  TcpTransport(args.gen, port=args.gen_port)]
-    if args.psu:
-        transports.append(TcpTransport(args.psu, port=args.psu_port))
+    try:
+        addresses, found = resolve_bench(
+            {"scope": args.scope, "generator": args.gen, "psu": args.psu},
+            subnet=args.subnet)
+    except AfeLabError as exc:
+        print(f"没找到仪器:{exc}", file=sys.stderr)
+        return 2
+    for endpoint in (found.endpoints if found else []):
+        print(f"发现 {endpoint.role:9s} {endpoint.address:22s} {endpoint.model}")
+    if "scope" not in addresses or "generator" not in addresses:
+        print("缺示波器或发生器,无法实验", file=sys.stderr)
+        return 2
+    transports = [TcpTransport(*addresses["scope"]), TcpTransport(*addresses["generator"])]
+    if "psu" in addresses:
+        transports.append(TcpTransport(*addresses["psu"]))
 
     with transports[0] as st, transports[1] as gt:
-        psu_transport = transports[2] if args.psu else None
+        psu_transport = transports[2] if len(transports) > 2 else None
         try:
             bench = Bench(
                 RigolMHO(st),
