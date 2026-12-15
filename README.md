@@ -224,6 +224,42 @@ The same numbers are available as a function: `scpikit.store.channel_stats(path)
 of `meta.json` on purpose — that schema is the contract with the agent and evaluation
 modules and this release does not change it.
 
+## Transfer profiling
+
+`scripts/transfer_probe.py` measures **where the seconds go** when a deep record is read
+back. It exists because a 25 Mpts trial on this bench spent ~90 s in the data path
+(55 s attributed to the instrument writing its own storage, 35 s to the LAN transfer) and
+we could not tell whether that was bandwidth or round trips.
+
+With the driver's 100k-point chunking, 25 Mpts is 250 blocks per channel × 2 = 500 blocks
+of three commands each. If one block costs ~70 ms, that alone is 35 s — which would mean
+the bottleneck is the *number* of round trips, not the wire, and a bigger chunk fixes it
+without any hardware change. The script settles this by measurement:
+
+| Measures | How it reads |
+|---|---|
+| command round-trip latency | median of 20 queries, the floor for any per-block cost |
+| first-touch delay | after `:STOP`, read 1,000 points — tens of seconds here would mean a one-off internal staging step |
+| per-block fixed cost | 10 blocks of 1,000 points (20 KB total, so the time is almost pure overhead) |
+| chunk sweep | same 2 Mpts window read with 100k/250k/500k/1M/2M blocks, fitted as `t = a + bytes / BW` |
+| full comparison | 25 Mpts × 2 channels with the current 100k chunking versus the best chunk found |
+| `:SAVE:` path | `:SAVE:MEMory:WAVeform C:/…bin` — the scope writing the whole record itself, timed |
+| SMB presence | `:SAVe:SMB:CONState?` — whether this firmware has the network-share subsystem |
+| concurrency | whether a second TCP connection to the scope is accepted (parallel channel reads) |
+
+```bash
+python3 scripts/transfer_probe.py            # full run, about 3 minutes
+python3 scripts/transfer_probe.py --quick    # skip the full 25 Mpts reads, about 1 minute
+python3 scripts/transfer_probe.py --fake     # rehearse the flow against the simulated scope
+```
+
+The stimulus is **not** touched by default — the generator and PSU outputs stay off, so
+the script is safe to run while something is still wired to the board (pass
+`--with-stimulus` to drive 0.2 Vpp). Scope settings it changes are restored afterwards.
+From the fitted `a` and `BW` the report predicts the total time for other chunk sizes and
+other link speeds, which is what decides "is a faster physical link worth it, or is the
+chunk size the real lever?".
+
 ## AI-generated content
 
 This repository's code and documentation were largely written by an AI coding
